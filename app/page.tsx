@@ -16,6 +16,7 @@ import { useAuthRole } from "@/app/contexts/AuthRoleContext";
 import { PERMISSION_DENIED_QUERY } from "@/lib/permissionDenied";
 import { updateTaskStatus } from "@/app/actions/tasks";
 import { supabase } from "@/lib/supabaseClient";
+import { pickDefaultBookingContact } from "@/lib/crmClientContacts";
 import { buildFinalizeShootPayload } from "@/lib/finalizeShootPayload";
 import { uploadSocialDeliverableFiles } from "@/lib/socialDeliverableUpload";
 import {
@@ -139,6 +140,7 @@ type CrmContactDirectoryEntry = {
   billingCountry: string;
   primaryEmail: string;
   ccEmails: string[];
+  isPrimary?: boolean;
 };
 
 type ContactPersonOption = SelectOption & {
@@ -614,6 +616,8 @@ function HomeContent() {
           first_name,
           last_name,
           phone,
+          role,
+          is_primary,
           company_id,
           clients!contacts_company_id_fkey (
             id,
@@ -683,6 +687,7 @@ function HomeContent() {
               .filter((e) => e.is_cc && typeof e.email === "string")
               .map((e) => String(e.email).trim())
               .filter(Boolean),
+            isPrimary: row.is_primary === true,
           } satisfies CrmContactDirectoryEntry;
         });
         console.info(`[booking] loaded ${nextContacts.length} contacts via browser Supabase fallback`);
@@ -727,6 +732,10 @@ function HomeContent() {
             billingCountry: (client.billing_country || client.country || "").trim(),
             primaryEmail: typeof person.email === "string" ? person.email.trim() : "",
             ccEmails: [],
+            isPrimary:
+              person.isPrimary === true ||
+              person.is_primary === true ||
+              !synthesized.some((item) => item.companyId === companyId),
           });
         }
       }
@@ -1178,18 +1187,21 @@ function HomeContent() {
       setCountry(option.client.country ?? "");
       setLexofficeContactId(option.client.lexoffice_contact_id ?? "");
 
-      // Clear a contact that belongs to a different business so the filtered
-      // Contact Person list stays coherent with this company.
-      if (
-        selectedContactId &&
-        crmContacts.some(
-          (contact) =>
-            contact.id === selectedContactId &&
-            nextClientId &&
-            contact.companyId &&
-            contact.companyId !== nextClientId
-        )
-      ) {
+      const companyContacts = crmContacts.filter((contact) => contact.companyId === nextClientId);
+      const currentBelongs =
+        Boolean(selectedContactId) && companyContacts.some((contact) => contact.id === selectedContactId);
+      if (!currentBelongs) {
+        const primary = pickDefaultBookingContact(companyContacts);
+        if (primary) {
+          const isPersistedContact =
+            Boolean(primary.id) && !primary.id.startsWith("lex-") && /^[0-9a-f-]{36}$/i.test(primary.id);
+          setSelectedContactId(isPersistedContact ? primary.id : null);
+          setContactPerson(primary.fullName);
+          setEmail(primary.primaryEmail);
+          setEmailCc(primary.ccEmails.join(", "));
+          setPhone(primary.phone || option.client.phone || "");
+          return;
+        }
         setSelectedContactId(null);
         setContactPerson("");
         setEmail("");
