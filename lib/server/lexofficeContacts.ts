@@ -154,6 +154,47 @@ function extractContactPersons(contact: LexofficeApiContact): ContactPerson[] {
   ];
 }
 
+/**
+ * Lexware requires `lastName` on a contact person. A single-word name is sent
+ * as the last name. Empty names are omitted.
+ */
+export function toLexofficeContactPersons(persons: ContactPerson[]): Array<{
+  salutation: string;
+  firstName?: string;
+  lastName: string;
+  emailAddress?: string;
+  phoneNumber?: string;
+  primary: boolean;
+}> {
+  const mapped: Array<{
+    salutation: string;
+    firstName?: string;
+    lastName: string;
+    emailAddress?: string;
+    phoneNumber?: string;
+    primary: boolean;
+  }> = [];
+
+  for (const person of persons) {
+    const parts = person.name.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) {
+      continue;
+    }
+    const lastName = parts[parts.length - 1] ?? "";
+    const firstName = parts.length > 1 ? parts.slice(0, -1).join(" ") : "";
+    mapped.push({
+      salutation: "",
+      ...(firstName ? { firstName } : {}),
+      lastName,
+      ...(person.email ? { emailAddress: person.email } : {}),
+      ...(person.phone ? { phoneNumber: person.phone } : {}),
+      primary: mapped.length === 0,
+    });
+  }
+
+  return mapped;
+}
+
 function splitPersonName(name: string): { firstName: string; lastName: string } {
   const trimmed = name.trim();
   if (!trimmed) {
@@ -466,17 +507,7 @@ export async function pushClientToLexoffice(params: {
 
   const authHeader = { Authorization: `Bearer ${apiKey}`, Accept: "application/json" };
 
-  const persons = (params.contactPersons ?? []).map((cp, i) => {
-    const nameParts = cp.name.trim().split(/\s+/);
-    return {
-      salutation: "",
-      firstName: nameParts[0] ?? "",
-      lastName: nameParts.slice(1).join(" ") || "",
-      ...(cp.email ? { emailAddress: cp.email } : {}),
-      ...(cp.phone ? { phoneNumber: cp.phone } : {}),
-      primary: i === 0,
-    };
-  });
+  const persons = toLexofficeContactPersons(params.contactPersons ?? []);
 
   const contactBody: Record<string, unknown> = {
     version: 0,
