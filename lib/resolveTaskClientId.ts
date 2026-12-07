@@ -136,7 +136,7 @@ function contactPersonsFromTask(input: TaskClientLinkInput): ContactPerson[] {
   ];
 }
 
-async function storeLexofficeId(
+export async function storeClientLexofficeId(
   supabase: SupabaseClient,
   clientId: string,
   lexofficeId: string
@@ -194,7 +194,7 @@ async function linkApprovedClientToLexoffice(
     try {
       const existingId = sanitizeLexofficeId(await findContactIdByEmail(email));
       if (existingId) {
-        await storeLexofficeId(supabase, clientId, existingId);
+        await storeClientLexofficeId(supabase, clientId, existingId);
         return;
       }
     } catch (error) {
@@ -223,7 +223,7 @@ async function linkApprovedClientToLexoffice(
     return;
   }
 
-  await storeLexofficeId(supabase, clientId, result.lexofficeId);
+  await storeClientLexofficeId(supabase, clientId, result.lexofficeId);
 }
 
 async function readStoredLexofficeId(

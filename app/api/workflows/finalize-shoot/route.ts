@@ -10,6 +10,8 @@ import {
   buildSeparateInvoiceEmailPlainText,
   buildSeparateInvoiceEmailSubject,
 } from "@/lib/finalizeShootEmail";
+import { loadClientForInvoiceLink, saveInvoiceLexofficeContact } from "@/lib/lexofficeClientLink";
+import { resolveInvoiceLexofficeContactId } from "@/lib/lexofficeInvoiceContact";
 import { createLexofficeInvoice, getLexofficePdfBuffer } from "@/lib/lexoffice";
 import type { LexofficeInvoiceLineItem } from "@/lib/lexoffice";
 import { resolveDeliverablesPath } from "@/lib/photosPaths";
@@ -362,15 +364,52 @@ export async function POST(request: Request) {
         input.hasSeparateInvoiceEmail && input.billingEmail
           ? input.billingEmail
           : input.contactEmail;
+      const invoiceName = input.billingEntityName || input.invoiceName;
+      const linkedClient = await loadClientForInvoiceLink(supabase, {
+        taskId: input.taskId,
+        billingName: invoiceName,
+      });
+      const resolvedContact = await resolveInvoiceLexofficeContactId({
+        knownLexofficeId: linkedClient?.lexofficeId || input.lexofficeContactId,
+        email: lexofficeEmail,
+        invoiceName,
+        contactPersonName: input.clientName || undefined,
+        addressSupplement: input.addressSupplement || undefined,
+        ...input.clientAddress,
+        allowCreate: Boolean(linkedClient),
+      });
+      const lexofficeContactId = resolvedContact.lexofficeId?.trim() ?? "";
+
+      if (
+        !linkedClient &&
+        !lexofficeContactId &&
+        lexofficeEmail.trim().length >= 3 &&
+        invoiceName.trim()
+      ) {
+        throw new Error(
+          "This booking is not linked to a client, so a Lexware contact was not created. Link the booking to a client before finalizing."
+        );
+      }
+
+      if (linkedClient && lexofficeContactId && lexofficeContactId !== linkedClient.lexofficeId) {
+        const saved = await saveInvoiceLexofficeContact(supabase, linkedClient.id, lexofficeContactId);
+        if (!saved) {
+          throw new Error(
+            resolvedContact.created
+              ? "The Lexware contact was created, but its id could not be saved on this client, so the invoice was not created."
+              : "This Lexware contact is already linked to another client. It was not saved on this client, and a duplicate was not created."
+          );
+        }
+      }
 
       invoice = await createLexofficeInvoice({
         client: {
-          invoiceName: input.billingEntityName || input.invoiceName,
+          invoiceName,
           email: lexofficeEmail,
           contactPersonName: input.clientName || undefined,
           addressSupplement: input.addressSupplement || undefined,
           ...input.clientAddress,
-          ...(input.lexofficeContactId ? { contactId: input.lexofficeContactId } : {}),
+          ...(lexofficeContactId ? { contactId: lexofficeContactId } : {}),
         },
         lineItems: input.lineItems,
         taxType: input.taxType,
