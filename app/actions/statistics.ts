@@ -425,17 +425,19 @@ export async function getProductivityTeamUsers(): Promise<
     return { ok: false, error: "Database is not configured." };
   }
 
-  const [profilesResult, clientsResult] = await Promise.all([
+  const [profilesResult, clientsResult, contactsResult] = await Promise.all([
     sb.from("profiles").select("id, full_name, email, role, is_archived"),
     sb.from("clients").select("user_id"),
+    sb.from("contacts").select("user_id"),
   ]);
   if (profilesResult.error) {
     return { ok: false, error: profilesResult.error.message };
   }
 
-  const clientAccountIds = clientsResult.error
-    ? new Set<string>()
-    : clientAccountIdSet((clientsResult.data ?? []) as { user_id?: unknown }[]);
+  const clientAccountIds = clientAccountIdSet([
+    ...((clientsResult.error ? [] : clientsResult.data ?? []) as { user_id?: unknown }[]),
+    ...((contactsResult.error ? [] : contactsResult.data ?? []) as { user_id?: unknown }[]),
+  ]);
   const users = filterPlannerStaffProfiles(
     (profilesResult.data ?? []) as {
       id: string;

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { planAgencyLoginMerge } from "@/lib/contactLoginAccess";
 import { assertModuleAccess } from "@/lib/server/assertModuleAccess";
 import { createSupabaseAdminClient } from "@/lib/supabaseAdmin";
 
@@ -75,11 +76,28 @@ export async function POST(request: Request) {
 
   const sourceLogin = typeof sourceRes.data.user_id === "string" ? sourceRes.data.user_id.trim() : "";
   const targetLogin = typeof targetRes.data.user_id === "string" ? targetRes.data.user_id.trim() : "";
-  if (sourceLogin && targetLogin) {
+  const { data: loginContacts, error: loginContactsError } = await supabase
+    .from("contacts")
+    .select("id, company_id, user_id, is_primary")
+    .in("company_id", [sourceId, targetId]);
+  if (loginContactsError) {
+    return NextResponse.json({ error: loginContactsError.message }, { status: 400 });
+  }
+  const loginPlan = planAgencyLoginMerge({
+    sourceClientUserId: sourceLogin || null,
+    targetClientUserId: targetLogin || null,
+    contacts: (loginContacts ?? []).map((row) => ({
+      id: String(row.id),
+      userId: typeof row.user_id === "string" ? row.user_id : null,
+      isPrimary: row.is_primary === true,
+      fromSource: row.company_id === sourceId,
+    })),
+  });
+  if (loginPlan.unplacedUserId) {
     return NextResponse.json(
       {
         error:
-          "Both clients have a website login. Remove one login before merging so neither account is dropped.",
+          "Both clients have logins and every contact already has one. Disable a contact login, then merge again.",
       },
       { status: 409 }
     );
@@ -139,17 +157,28 @@ export async function POST(request: Request) {
     }
   }
 
-  if (sourceLogin && !targetLogin) {
+  if (sourceLogin) {
     const { error: clearLoginError } = await supabase.from("clients").update({ user_id: null }).eq("id", sourceId);
     if (clearLoginError) {
       return NextResponse.json({ error: clearLoginError.message }, { status: 400 });
     }
+  }
+  if (loginPlan.agencyUserId && loginPlan.agencyUserId !== targetLogin) {
     const { error: moveLoginError } = await supabase
       .from("clients")
-      .update({ user_id: sourceLogin })
+      .update({ user_id: loginPlan.agencyUserId })
       .eq("id", targetId);
     if (moveLoginError) {
       return NextResponse.json({ error: moveLoginError.message }, { status: 400 });
+    }
+  }
+  for (const [contactId, userId] of Object.entries(loginPlan.contactUserIds)) {
+    const { error: contactLoginError } = await supabase
+      .from("contacts")
+      .update({ user_id: userId })
+      .eq("id", contactId);
+    if (contactLoginError) {
+      return NextResponse.json({ error: contactLoginError.message }, { status: 400 });
     }
   }
 

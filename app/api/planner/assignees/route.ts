@@ -81,12 +81,20 @@ async function loadStaffProfileRows(
 }
 
 async function loadClientAccountIds(sb: ServiceClient): Promise<Set<string>> {
-  const { data, error } = await sb.from("clients").select("user_id");
-  if (error) {
-    console.warn("[planner/assignees] clients lookup skipped:", error.message);
-    return new Set();
+  const [clients, contacts] = await Promise.all([
+    sb.from("clients").select("user_id"),
+    sb.from("contacts").select("user_id"),
+  ]);
+  if (clients.error) {
+    console.warn("[planner/assignees] clients lookup skipped:", clients.error.message);
   }
-  return clientAccountIdSet((data ?? []) as { user_id?: unknown }[]);
+  if (contacts.error) {
+    console.warn("[planner/assignees] contacts lookup skipped:", contacts.error.message);
+  }
+  return clientAccountIdSet([
+    ...((clients.data ?? []) as { user_id?: unknown }[]),
+    ...((contacts.data ?? []) as { user_id?: unknown }[]),
+  ]);
 }
 
 type AssigneeProfileRow = {

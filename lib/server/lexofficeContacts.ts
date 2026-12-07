@@ -14,6 +14,8 @@ export type ContactPerson = {
   isPrimary?: boolean;
   instagram?: string;
   tiktok?: string;
+  userId?: string | null;
+  loginDisabled?: boolean;
 };
 
 interface LexofficeApiContactPerson {

@@ -25,11 +25,13 @@ type ContactRow = {
   is_primary?: boolean | null;
   instagram?: string | null;
   tiktok?: string | null;
+  user_id?: string | null;
+  login_disabled?: boolean | null;
   contact_emails?: EmailRow[] | null;
 };
 
 const CONTACT_SELECT =
-  "id, company_id, first_name, last_name, phone, role, is_primary, instagram, tiktok, contact_emails(email, is_primary, is_cc)";
+  "id, company_id, first_name, last_name, phone, role, is_primary, instagram, tiktok, user_id, login_disabled, contact_emails(email, is_primary, is_cc)";
 
 function primaryEmail(emails: EmailRow[] | null | undefined): string {
   const list = Array.isArray(emails) ? emails : [];
@@ -54,6 +56,8 @@ function toPerson(row: ContactRow): ContactPerson | null {
     isPrimary: row.is_primary === true,
     instagram: row.instagram?.trim() ?? "",
     tiktok: row.tiktok?.trim() ?? "",
+    userId: typeof row.user_id === "string" ? row.user_id : null,
+    loginDisabled: row.login_disabled === true,
   };
 }
 

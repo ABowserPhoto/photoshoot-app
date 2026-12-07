@@ -96,6 +96,8 @@ function safeContactPersons(value: unknown): ContactPerson[] {
       isPrimary: row.isPrimary === true || row.is_primary === true,
       instagram: typeof row.instagram === "string" ? row.instagram : "",
       tiktok: typeof row.tiktok === "string" ? row.tiktok : "",
+      userId: typeof row.userId === "string" ? row.userId : typeof row.user_id === "string" ? row.user_id : null,
+      loginDisabled: row.loginDisabled === true || row.login_disabled === true,
     });
   }
   return withSinglePrimary(people);

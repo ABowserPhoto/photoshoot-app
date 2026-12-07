@@ -19,6 +19,8 @@ export type ContactPerson = {
   isPrimary: boolean;
   instagram: string;
   tiktok: string;
+  userId?: string | null;
+  loginDisabled?: boolean;
 };
 
 export type CrmClient = {
@@ -142,6 +144,10 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
   const [mergeTargetId, setMergeTargetId] = useState("");
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateClientRow[][] | null>(null);
   const [duplicatesLoading, setDuplicatesLoading] = useState(false);
+  const [loginTarget, setLoginTarget] = useState<ContactPerson | null>(null);
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
   const [merging, setMerging] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [clientPendingDelete, setClientPendingDelete] = useState<CrmClient | null>(null);
@@ -309,6 +315,86 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
         isPrimary: personIndex === index,
       })),
     }));
+  };
+
+  const applyContactLogin = (contactId: string, userId: string | null, loginDisabled: boolean) => {
+    setForm((prev) => ({
+      ...prev,
+      contact_persons: prev.contact_persons.map((person) =>
+        person.id === contactId ? { ...person, userId, loginDisabled } : person
+      ),
+    }));
+  };
+
+  const openEnableLogin = (person: ContactPerson) => {
+    setLoginTarget(person);
+    setLoginEmail(person.email);
+    setLoginPassword("");
+  };
+
+  const submitEnableLogin = async () => {
+    if (!loginTarget) {
+      return;
+    }
+    setLoginBusy(true);
+    onError(null);
+    try {
+      const response = await fetch("/api/admin/crm/contacts/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          contactId: loginTarget.id,
+          email: loginEmail,
+          password: loginPassword,
+          action: "enable",
+        }),
+      });
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        userId?: string | null;
+        loginDisabled?: boolean;
+      } | null;
+      if (!response.ok || !json?.ok) {
+        throw new Error(json?.error ?? `Could not enable the login (${response.status})`);
+      }
+      applyContactLogin(loginTarget.id, json.userId ?? null, json.loginDisabled === true);
+      setLoginTarget(null);
+      onToast("Login enabled. No email was sent.");
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to enable the login.");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const disableContactLogin = async (person: ContactPerson) => {
+    setLoginBusy(true);
+    onError(null);
+    try {
+      const response = await fetch("/api/admin/crm/contacts/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ contactId: person.id, action: "disable" }),
+      });
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        userId?: string | null;
+        loginDisabled?: boolean;
+      } | null;
+      if (!response.ok || !json?.ok) {
+        throw new Error(json?.error ?? `Could not disable the login (${response.status})`);
+      }
+      applyContactLogin(person.id, json.userId ?? person.userId ?? null, true);
+      onToast("Login disabled. They can no longer sign in.");
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to disable the login.");
+    } finally {
+      setLoginBusy(false);
+    }
   };
 
   const loadDuplicates = async () => {
@@ -751,8 +837,8 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
               </ul>
             )}
             <p className="mt-3 text-xs text-zinc-500">
-              Nothing is merged until you confirm. Contacts, bookings, and a single website login move to the target.
-              Lexware is not changed.
+              Nothing is merged until you confirm. Contacts and bookings move to the target. If both rows have a
+              login, both logins stay. Lexware is not changed.
             </p>
           </div>
         ) : null}
@@ -1117,6 +1203,32 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
                             />
                             Primary contact for Lexware and new bookings
                           </label>
+                          <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+                            {cp.userId && !cp.loginDisabled ? (
+                              <button
+                                type="button"
+                                onClick={() => void disableContactLogin(cp)}
+                                disabled={loginBusy}
+                                className="inline-flex h-8 items-center rounded-lg border border-zinc-600 px-3 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                              >
+                                Disable login
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openEnableLogin(cp)}
+                                disabled={loginBusy}
+                                className="inline-flex h-8 items-center rounded-lg border border-violet-500/40 px-3 text-xs font-semibold text-violet-100 hover:bg-violet-500/10 disabled:opacity-50"
+                              >
+                                {cp.loginDisabled ? "Enable login" : "Enable login"}
+                              </button>
+                            )}
+                            {cp.userId ? (
+                              <span className="text-[11px] text-zinc-500">
+                                {cp.loginDisabled ? "Login disabled" : "Login on"}
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
                       </div>
                     ))}
@@ -1292,6 +1404,66 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
         </div>
       ) : null}
 
+      {loginTarget ? (
+        <div className="fixed inset-0 z-[160] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="contact-login-title"
+            className="w-full max-w-lg rounded-2xl border border-zinc-700 bg-zinc-900 p-6 shadow-2xl"
+          >
+            <h3 id="contact-login-title" className="text-lg font-semibold text-white">
+              Enable login
+            </h3>
+            <p className="mt-2 text-sm text-zinc-300">
+              {loginTarget.name.trim() || "This contact"} can sign in with the email and password below. No email
+              is sent.
+            </p>
+            <label className="mt-5 block text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              Email
+              <input
+                type="email"
+                value={loginEmail}
+                onChange={(event) => setLoginEmail(event.target.value)}
+                className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-violet-500"
+              />
+            </label>
+            <label className="mt-4 block text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              Password
+              <input
+                type="password"
+                value={loginPassword}
+                onChange={(event) => setLoginPassword(event.target.value)}
+                autoComplete="off"
+                className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-violet-500"
+              />
+            </label>
+            <p className="mt-3 text-xs text-zinc-500">
+              A primary contact, and the existing agency login, can see every booking. Any other contact sees only
+              bookings assigned to them. They see this agency&apos;s prices, not the pricing tier name.
+            </p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setLoginTarget(null)}
+                disabled={loginBusy}
+                className="rounded-lg border border-zinc-700 px-4 py-2 text-sm font-semibold text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void submitEnableLogin()}
+                disabled={loginBusy}
+                className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+              >
+                {loginBusy ? "Enabling…" : "Enable login"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {isMergeModalOpen && selectedSourceClient ? (
         <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
           <div
@@ -1329,7 +1501,7 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
 
             <p className="mt-3 text-xs text-zinc-500">
               Contacts and bookings move onto the target. The source row is removed after that. Lexware is not
-              changed. If both clients have a website login, the merge stops so neither login is dropped.
+              changed. If both clients have a website login, those logins stay on the target as contact logins.
             </p>
 
             <div className="mt-6 flex justify-end gap-3">
