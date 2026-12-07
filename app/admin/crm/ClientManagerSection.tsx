@@ -9,6 +9,7 @@ import { approveClient } from "@/app/actions/approveClient";
 import { formatEuro } from "@/lib/adminStatsFormat";
 import { withSinglePrimary, type DuplicateClientRow } from "@/lib/crmClientContacts";
 import { pricingTierLabel, type PricingTier } from "@/lib/pricingTiers";
+import { normalizeSocialHandle } from "@/lib/socialHandles";
 
 export type ContactPerson = {
   id: string;
@@ -37,6 +38,8 @@ export type CrmClient = {
   isApproved: boolean;
   hasLogin: boolean;
   pricingTier: PricingTier | null;
+  instagram: string;
+  tiktok: string;
 };
 
 type ClientFormState = {
@@ -50,6 +53,8 @@ type ClientFormState = {
   contact_persons: ContactPerson[];
   is_approved: boolean;
   pricing_tier: PricingTier | null;
+  instagram: string;
+  tiktok: string;
 };
 
 const EMPTY_FORM: ClientFormState = {
@@ -63,6 +68,8 @@ const EMPTY_FORM: ClientFormState = {
   contact_persons: [],
   is_approved: true,
   pricing_tier: null,
+  instagram: "",
+  tiktok: "",
 };
 
 function pricingTierTone(tier: PricingTier): string {
@@ -174,7 +181,15 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
           const companyName = client.companyName.toLowerCase();
           const contactName = client.contactName.toLowerCase();
           const email = client.email.toLowerCase();
-          return companyName.includes(query) || contactName.includes(query) || email.includes(query);
+          const instagram = (client.instagram ?? "").toLowerCase();
+          const tiktok = (client.tiktok ?? "").toLowerCase();
+          return (
+            companyName.includes(query) ||
+            contactName.includes(query) ||
+            email.includes(query) ||
+            instagram.includes(query) ||
+            tiktok.includes(query)
+          );
         });
 
     return [...matched].sort((a, b) => {
@@ -279,6 +294,8 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
       contact_persons: asFormContacts(client.contactPersons),
       is_approved: client.isApproved,
       pricing_tier: client.pricingTier,
+      instagram: client.instagram ?? "",
+      tiktok: client.tiktok ?? "",
     });
     setModalOpen(true);
   };
@@ -426,6 +443,16 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
   };
 
   const handleSave = async () => {
+    const instagram = normalizeSocialHandle(form.instagram, "instagram");
+    if (!instagram.ok) {
+      onError(instagram.error);
+      return;
+    }
+    const tiktok = normalizeSocialHandle(form.tiktok, "tiktok");
+    if (!tiktok.ok) {
+      onError(tiktok.error);
+      return;
+    }
     if (!form.company_name.trim()) {
       onError("Company name is required.");
       return;
@@ -455,6 +482,8 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
           billing_address: form.billing_address.trim(),
           lexoffice_id: form.lexoffice_id.trim(),
           contact_persons: validPersons,
+          instagram: instagram.handle ?? "",
+          tiktok: tiktok.handle ?? "",
           pricing_tier: form.pricing_tier,
           ...(form.id ? { is_approved: form.is_approved } : {}),
         }),
@@ -957,6 +986,13 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
                     <td className="px-4 py-3 text-zinc-300">
                       <div>{client.email || "—"}</div>
                       <div className="mt-0.5 text-xs text-zinc-500">{client.phone || "No phone"}</div>
+                      {client.instagram || client.tiktok ? (
+                        <div className="mt-0.5 text-xs text-zinc-500">
+                          {client.instagram ? <span>IG {client.instagram}</span> : null}
+                          {client.instagram && client.tiktok ? " · " : null}
+                          {client.tiktok ? <span>TT {client.tiktok}</span> : null}
+                        </div>
+                      ) : null}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-zinc-400">{client.lexofficeId || "—"}</td>
                     <td className="px-4 py-3 font-medium text-zinc-100">{formatEuro(client.lifetimeRevenue)}</td>
@@ -1062,6 +1098,29 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
                   />
                 </label>
               </div>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                  Instagram
+                  <input
+                    value={form.instagram}
+                    onChange={(event) => setForm((prev) => ({ ...prev, instagram: event.target.value }))}
+                    placeholder="@handle or profile URL"
+                    className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-violet-500"
+                  />
+                </label>
+                <label className="block text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                  TikTok
+                  <input
+                    value={form.tiktok}
+                    onChange={(event) => setForm((prev) => ({ ...prev, tiktok: event.target.value }))}
+                    placeholder="@handle or profile URL"
+                    className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-violet-500"
+                  />
+                </label>
+              </div>
+              <p className="-mt-2 text-xs text-zinc-500">
+                Optional. A handle or profile URL is saved as @handle for social captions.
+              </p>
               <label className="block text-xs font-semibold uppercase tracking-wide text-zinc-400">
                 Billing address
                 <textarea

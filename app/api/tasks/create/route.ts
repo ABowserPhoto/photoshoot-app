@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { getAuthRole } from "@/lib/server/getAuthRole";
 import { attachClientIdToTaskPayload } from "@/lib/resolveTaskClientId";
 import { parseBracketSizeForDb } from "@/lib/bracketSize";
+import { assignSocialHandleColumns } from "@/lib/socialHandles";
 
 export const dynamic = "force-dynamic";
 
@@ -50,6 +51,11 @@ export async function POST(request: Request) {
     insertRow.bracket_size = bracket_size;
   } else {
     delete insertRow.bracket_size;
+  }
+
+  const socialError = assignSocialHandleColumns(insertRow);
+  if (socialError) {
+    return NextResponse.json({ error: socialError }, { status: 400 });
   }
 
   insertRow.status = "awaiting_folder_creation";

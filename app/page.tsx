@@ -25,6 +25,7 @@ import {
   normalizeBracketSize,
   parseBracketSizeForDb,
 } from "@/lib/bracketSize";
+import { normalizeSocialHandle } from "@/lib/socialHandles";
 
 type AmountType = "Net" | "Gross";
 type PhotoshootType =
@@ -93,6 +94,8 @@ type Client = {
   email?: string | null;
   phone?: string | null;
   lexoffice_contact_id: string | null;
+  instagram?: string | null;
+  tiktok?: string | null;
 };
 
 type CatalogItem = {
@@ -119,6 +122,8 @@ type ClientDirectoryEntry = {
   email: string;
   phone: string;
   lexoffice_contact_id: string;
+  instagram: string;
+  tiktok: string;
 };
 
 type ClientNameOption = SelectOption & {
@@ -196,6 +201,8 @@ type TaskSupabasePayload = {
   linked_item_id: string | null;
   local_open_path: string | null;
   bracket_size?: number | null;
+  instagram: string | null;
+  tiktok: string | null;
 };
 
 const selectStyles = {
@@ -351,6 +358,8 @@ function HomeContent() {
   const [hasSeparateInvoiceEmail, setHasSeparateInvoiceEmail] = useState(false);
   const [invoiceEmailAddress, setInvoiceEmailAddress] = useState("");
   const [phone, setPhone] = useState("");
+  const [instagram, setInstagram] = useState("");
+  const [tiktok, setTiktok] = useState("");
   const [services, setServices] = useState<LineItem[]>([{ name: "", quantity: 1, price: 0, lexoffice_id: null }]);
   const [products, setProducts] = useState<LineItem[]>([{ name: "", quantity: 1, price: 0, lexoffice_id: null }]);
   const [taxPercentage, setTaxPercentage] = useState(19);
@@ -436,6 +445,11 @@ function HomeContent() {
     label: client.company_name,
     client,
   }));
+  const selectedClientProfile = useMemo(
+    () => clientDirectory.find((client) => client.id != null && client.id === selectedClientId) ?? null,
+    [clientDirectory, selectedClientId]
+  );
+
   const selectedClientNameOption = useMemo<ClientNameOption | null>(() => {
     const trimmedName = companyName.trim();
     if (!trimmedName) {
@@ -562,7 +576,7 @@ function HomeContent() {
       supabase
         .from("clients")
         .select(
-          "id, company_name, street, zip_code, city, country, address_supplement, billing_street, billing_city, billing_postal_code, billing_country, email, phone, lexoffice_contact_id, lexoffice_id, contact_persons"
+          "id, company_name, street, zip_code, city, country, address_supplement, billing_street, billing_city, billing_postal_code, billing_country, email, phone, lexoffice_contact_id, lexoffice_id, contact_persons, instagram, tiktok"
         )
         .order("company_name", { ascending: true }),
       supabase
@@ -769,6 +783,8 @@ function HomeContent() {
       email?: string | null;
       phone?: string | null;
       lexoffice_contact_id?: string | null;
+      instagram?: string | null;
+      tiktok?: string | null;
     }) => {
       const companyNameValue = (record.company_name ?? "").trim();
       if (!companyNameValue) {
@@ -788,6 +804,8 @@ function HomeContent() {
         email: existing?.email || record.email || "",
         phone: existing?.phone || record.phone || "",
         lexoffice_contact_id: existing?.lexoffice_contact_id || record.lexoffice_contact_id || "",
+        instagram: existing?.instagram || record.instagram || "",
+        tiktok: existing?.tiktok || record.tiktok || "",
       };
       mergedClients.set(key, nextEntry);
     };
@@ -892,6 +910,8 @@ function HomeContent() {
     setHasSeparateInvoiceEmail(false);
     setInvoiceEmailAddress("");
     setPhone("");
+    setInstagram("");
+    setTiktok("");
     setServices([{ name: "", quantity: 1, price: 0, lexoffice_id: null }]);
     setProducts([{ name: "", quantity: 1, price: 0, lexoffice_id: null }]);
     setTaxPercentage(19);
@@ -1093,6 +1113,8 @@ function HomeContent() {
     setHasSeparateInvoiceEmail(task.hasSeparateInvoiceEmail ?? false);
     setInvoiceEmailAddress(task.invoiceEmailAddress ?? "");
     setPhone(task.phone);
+    setInstagram(task.instagram);
+    setTiktok(task.tiktok);
     setServices(
       task.services.length > 0
         ? ensureSingleTrailingEmptyRow(task.services)
@@ -1420,6 +1442,17 @@ function HomeContent() {
       return;
     }
 
+    const instagramHandle = normalizeSocialHandle(instagram, "instagram");
+    if (!instagramHandle.ok) {
+      setFormError(instagramHandle.error);
+      return;
+    }
+    const tiktokHandle = normalizeSocialHandle(tiktok, "tiktok");
+    if (!tiktokHandle.ok) {
+      setFormError(tiktokHandle.error);
+      return;
+    }
+
     const { firstName: contactFirstName, lastName: contactLastName } = splitContactPerson(contactPerson);
 
     setIsSubmitting(true);
@@ -1555,6 +1588,8 @@ function HomeContent() {
       ...(isImmobilienPhotoshootType(photoshootType)
         ? { bracket_size: parseBracketSizeForDb(bracketSize, { photoshootType, fallback: 5 }) }
         : { bracket_size: null }),
+      instagram: instagramHandle.handle,
+      tiktok: tiktokHandle.handle,
     };
 
     if (editingTaskId) {
@@ -2427,6 +2462,40 @@ function HomeContent() {
                         <option value="Event">Event</option>
                       </select>
                     </label>
+                    {isAdmin ? (
+                      <>
+                        <label className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                          Instagram
+                          <input
+                            value={instagram}
+                            onChange={(event) => setInstagram(event.target.value)}
+                            placeholder="@handle or profile URL"
+                            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none ring-zinc-400 focus:ring-2 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                          />
+                          <span className="mt-1 block text-[11px] font-normal text-zinc-500">
+                            Optional booking override. Leave blank to use the client profile
+                            {selectedClientProfile?.instagram
+                              ? ` (${selectedClientProfile.instagram})`
+                              : ""}
+                            .
+                          </span>
+                        </label>
+                        <label className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                          TikTok
+                          <input
+                            value={tiktok}
+                            onChange={(event) => setTiktok(event.target.value)}
+                            placeholder="@handle or profile URL"
+                            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none ring-zinc-400 focus:ring-2 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                          />
+                          <span className="mt-1 block text-[11px] font-normal text-zinc-500">
+                            Optional booking override. Leave blank to use the client profile
+                            {selectedClientProfile?.tiktok ? ` (${selectedClientProfile.tiktok})` : ""}
+                            .
+                          </span>
+                        </label>
+                      </>
+                    ) : null}
                     {isImmobilienPhotoshootType(photoshootType) ? (
                       <label className="sm:col-span-2 text-sm font-medium text-zinc-700 dark:text-zinc-300">
                         Bracket Size
