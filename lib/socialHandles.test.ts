@@ -29,6 +29,18 @@ test("normalizes handles and profile URLs to @handle", () => {
   assert.equal(normalizeSocialHandle("not a handle", "instagram").ok, false);
 });
 
+test("the selected contact handle wins, then the booking, then the client", () => {
+  const resolved = resolveShootSocialHandles({
+    contactInstagram: "@agent",
+    contactTiktok: "",
+    bookingInstagram: "@shoot.model",
+    bookingTiktok: "@shoottok",
+    clientInstagram: "@client",
+    clientTiktok: "@clienttok",
+  });
+  assert.deepEqual(resolved, { instagram: "@agent", tiktok: "@shoottok" });
+});
+
 test("booking handle overrides the client handle for that network only", () => {
   const resolved = resolveShootSocialHandles({
     bookingInstagram: "https://instagram.com/shoot.model/",
