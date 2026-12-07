@@ -62,13 +62,14 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Cannot send a message to yourself." }, { status: 400 });
   }
 
-  const [{ data: recipient, error: recipientError }, clientLink] = await Promise.all([
+  const [{ data: recipient, error: recipientError }, clientLink, contactLink] = await Promise.all([
     sb
       .from("profiles")
       .select("id, full_name, email, role, is_archived")
       .eq("id", recipientId)
       .maybeSingle(),
     sb.from("clients").select("user_id").eq("user_id", recipientId).maybeSingle(),
+    sb.from("contacts").select("user_id").eq("user_id", recipientId).maybeSingle(),
   ]);
 
   if (recipientError) {
@@ -84,11 +85,10 @@ export async function POST(request: Request) {
     role?: string | null;
     is_archived?: boolean;
   };
-  const linkedClientIds = clientLink.error
-    ? new Set<string>()
-    : clientAccountIdSet(
-        clientLink.data ? [clientLink.data as { user_id?: unknown }] : []
-      );
+  const linkedClientIds = clientAccountIdSet([
+    ...(clientLink.error || !clientLink.data ? [] : [clientLink.data as { user_id?: unknown }]),
+    ...(contactLink.error || !contactLink.data ? [] : [contactLink.data as { user_id?: unknown }]),
+  ]);
   if (!isSelectablePlannerStaffProfile(recipientRow, linkedClientIds)) {
     return NextResponse.json(
       { error: "Choose an active staff account." },

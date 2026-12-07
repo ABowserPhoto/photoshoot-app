@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 
+import { withSinglePrimary } from "@/lib/crmClientContacts";
 import { buildCompanyLtvMap, normalizeCompanyKey } from "@/lib/crmClientLtv";
 import {
   parsePricingTier,
@@ -13,6 +14,7 @@ import { loadReminderDatesByCompanyId } from "@/lib/server/contactReminderDates"
 import { deleteCrmClient } from "@/lib/server/deleteCrmClient";
 import { getAdminAreaAuth } from "@/lib/server/getAdminAreaAuth";
 import { pushClientToLexoffice, type ContactPerson } from "@/lib/server/lexofficeContacts";
+import { loadContactPersonsByCompany, syncClientContacts } from "@/lib/server/syncClientContacts";
 import { readSocialHandleField, type SocialPlatform } from "@/lib/socialHandles";
 
 export const dynamic = "force-dynamic";
@@ -80,27 +82,37 @@ function safeContactPersons(value: unknown): ContactPerson[] {
   if (!Array.isArray(value)) {
     return [];
   }
-  return value
-    .map((item) => {
-      if (!item || typeof item !== "object") {
-        return null;
-      }
-      const row = item as Record<string, unknown>;
-      return {
-        id: typeof row.id === "string" ? row.id : String(Math.random()),
-        name: typeof row.name === "string" ? row.name : "",
-        email: typeof row.email === "string" ? row.email : "",
-        phone: typeof row.phone === "string" ? row.phone : "",
-        role: typeof row.role === "string" ? row.role : "",
-      };
-    })
-    .filter((item): item is ContactPerson => item !== null && item.name.trim() !== "");
+  const people: ContactPerson[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const row = item as Record<string, unknown>;
+    const name = typeof row.name === "string" ? row.name : "";
+    if (!name.trim()) {
+      continue;
+    }
+    people.push({
+      id: typeof row.id === "string" ? row.id : String(Math.random()),
+      name,
+      email: typeof row.email === "string" ? row.email : "",
+      phone: typeof row.phone === "string" ? row.phone : "",
+      role: typeof row.role === "string" ? row.role : "",
+      isPrimary: row.isPrimary === true || row.is_primary === true,
+      instagram: typeof row.instagram === "string" ? row.instagram : "",
+      tiktok: typeof row.tiktok === "string" ? row.tiktok : "",
+      userId: typeof row.userId === "string" ? row.userId : typeof row.user_id === "string" ? row.user_id : null,
+      loginDisabled: row.loginDisabled === true || row.login_disabled === true,
+    });
+  }
+  return withSinglePrimary(people);
 }
 
 function mapClientRow(
   row: ClientRow,
   ltvByCompany: Map<string, number>,
-  reminderDatesByCompany: Map<string, string[]> = new Map()
+  reminderDatesByCompany: Map<string, string[]> = new Map(),
+  personsByCompany: Map<string, ContactPerson[]> = new Map()
 ): CrmClientRecord {
   const companyName = row.company_name?.trim() ?? "";
   const companyKey = normalizeCompanyKey(companyName);
@@ -112,7 +124,7 @@ function mapClientRow(
     phone: row.phone?.trim() ?? "",
     billingAddress: composeBillingAddress(row),
     lexofficeId: row.lexoffice_id?.trim() || row.lexoffice_contact_id?.trim() || "",
-    contactPersons: safeContactPersons(row.contact_persons),
+    contactPersons: personsByCompany.get(row.id) ?? safeContactPersons(row.contact_persons),
     lifetimeRevenue: companyKey ? (ltvByCompany.get(companyKey) ?? 0) : 0,
     reminderDates: reminderDatesByCompany.get(row.id) ?? [],
     isApproved: row.is_approved === true,
@@ -154,12 +166,38 @@ export async function GET() {
   }
 
   const ltvByCompany = buildCompanyLtvMap((tasksRes.data ?? []) as Record<string, unknown>[]);
-  const reminderDatesByCompany = await loadReminderDatesByCompanyId(supabase);
+  const [reminderDatesByCompany, personsByCompany] = await Promise.all([
+    loadReminderDatesByCompanyId(supabase),
+    loadContactPersonsByCompany(supabase),
+  ]);
   const clients = ((clientsRes.data ?? []) as ClientRow[])
-    .map((row) => mapClientRow(row, ltvByCompany, reminderDatesByCompany))
+    .map((row) => mapClientRow(row, ltvByCompany, reminderDatesByCompany, personsByCompany))
     .sort((a, b) => a.companyName.localeCompare(b.companyName, "en"));
 
   return NextResponse.json({ ok: true, clients });
+}
+
+const TASK_LTV_COLUMNS =
+  "company_name, client, expected_revenue, is_paid, credit_note_paid, is_credit_note, status, services, products, discount, tax_percentage, amount_type";
+
+async function finishClientWrite(
+  supabase: NonNullable<ReturnType<typeof serviceSupabase>>,
+  row: ClientRow,
+  persons: ContactPerson[],
+  status = 200
+) {
+  const syncError = await syncClientContacts(supabase, row.id, persons);
+  if (syncError) {
+    return NextResponse.json(
+      { error: `Client saved, but the contact list was not: ${syncError}` },
+      { status: 400 }
+    );
+  }
+  const { data: tasks } = await supabase.from("tasks").select(TASK_LTV_COLUMNS);
+  const ltvByCompany = buildCompanyLtvMap((tasks ?? []) as Record<string, unknown>[]);
+  const client = mapClientRow(row, ltvByCompany);
+  client.contactPersons = safeContactPersons(persons);
+  return NextResponse.json({ ok: true, client }, { status });
 }
 
 type ClientUpsertBody = {
@@ -319,13 +357,7 @@ export async function POST(request: Request) {
         .eq("id", clientId);
     }
 
-    const { data: tasks } = await supabase
-      .from("tasks")
-      .select(
-        "company_name, client, expected_revenue, is_paid, credit_note_paid, is_credit_note, status, services, products, discount, tax_percentage, amount_type"
-      );
-    const ltvByCompany = buildCompanyLtvMap((tasks ?? []) as Record<string, unknown>[]);
-    return NextResponse.json({ ok: true, client: mapClientRow(data as ClientRow, ltvByCompany) });
+    return finishClientWrite(supabase, data as ClientRow, contactPersons);
   }
 
   // Match on lexoffice_id when present so re-saves do not hit clients_lexoffice_id_key.
@@ -346,13 +378,7 @@ export async function POST(request: Request) {
           .eq("id", insertedId);
       }
 
-      const { data: tasks } = await supabase
-        .from("tasks")
-        .select(
-          "company_name, client, expected_revenue, is_paid, credit_note_paid, is_credit_note, status, services, products, discount, tax_percentage, amount_type"
-        );
-      const ltvByCompany = buildCompanyLtvMap((tasks ?? []) as Record<string, unknown>[]);
-      return NextResponse.json({ ok: true, client: mapClientRow(upserted as ClientRow, ltvByCompany) }, { status: 201 });
+      return finishClientWrite(supabase, upserted as ClientRow, contactPersons, 201);
     }
 
     if (upsertError && /clients_lexoffice_id_key|duplicate key.*lexoffice_id/i.test(upsertError.message)) {
@@ -369,13 +395,7 @@ export async function POST(request: Request) {
           .select("*")
           .single();
         if (!updateError && updated) {
-          const { data: tasks } = await supabase
-            .from("tasks")
-            .select(
-              "company_name, client, expected_revenue, is_paid, credit_note_paid, is_credit_note, status, services, products, discount, tax_percentage, amount_type"
-            );
-          const ltvByCompany = buildCompanyLtvMap((tasks ?? []) as Record<string, unknown>[]);
-          return NextResponse.json({ ok: true, client: mapClientRow(updated as ClientRow, ltvByCompany) });
+          return finishClientWrite(supabase, updated as ClientRow, contactPersons);
         }
       }
     }
@@ -401,13 +421,7 @@ export async function POST(request: Request) {
           .select("*")
           .single();
         if (!updateError && updated) {
-          const { data: tasks } = await supabase
-            .from("tasks")
-            .select(
-              "company_name, client, expected_revenue, is_paid, credit_note_paid, is_credit_note, status, services, products, discount, tax_percentage, amount_type"
-            );
-          const ltvByCompany = buildCompanyLtvMap((tasks ?? []) as Record<string, unknown>[]);
-          return NextResponse.json({ ok: true, client: mapClientRow(updated as ClientRow, ltvByCompany) });
+          return finishClientWrite(supabase, updated as ClientRow, contactPersons);
         }
       }
     }
@@ -423,13 +437,7 @@ export async function POST(request: Request) {
       .eq("id", insertedId);
   }
 
-  const { data: tasks } = await supabase
-    .from("tasks")
-    .select(
-      "company_name, client, expected_revenue, is_paid, credit_note_paid, is_credit_note, status, services, products, discount, tax_percentage, amount_type"
-    );
-  const ltvByCompany = buildCompanyLtvMap((tasks ?? []) as Record<string, unknown>[]);
-  return NextResponse.json({ ok: true, client: mapClientRow(data as ClientRow, ltvByCompany) }, { status: 201 });
+  return finishClientWrite(supabase, data as ClientRow, contactPersons, 201);
 }
 
 export async function PATCH(request: Request) {

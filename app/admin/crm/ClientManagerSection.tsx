@@ -7,6 +7,7 @@ import ReminderDraftedMarker from "@/app/admin/crm/ReminderDraftedMarker";
 import PricingTierPicker from "@/app/admin/crm/PricingTierPicker";
 import { approveClient } from "@/app/actions/approveClient";
 import { formatEuro } from "@/lib/adminStatsFormat";
+import { withSinglePrimary, type DuplicateClientRow } from "@/lib/crmClientContacts";
 import { pricingTierLabel, type PricingTier } from "@/lib/pricingTiers";
 import { normalizeSocialHandle } from "@/lib/socialHandles";
 
@@ -16,6 +17,11 @@ export type ContactPerson = {
   email: string;
   phone: string;
   role: string;
+  isPrimary: boolean;
+  instagram: string;
+  tiktok: string;
+  userId?: string | null;
+  loginDisabled?: boolean;
 };
 
 export type CrmClient = {
@@ -102,8 +108,28 @@ function PricingTierBadge({ client }: { client: CrmClient }) {
   );
 }
 
-function newContactPerson(): ContactPerson {
-  return { id: crypto.randomUUID(), name: "", email: "", phone: "", role: "" };
+function newContactPerson(isPrimary = false): ContactPerson {
+  return {
+    id: crypto.randomUUID(),
+    name: "",
+    email: "",
+    phone: "",
+    role: "",
+    isPrimary,
+    instagram: "",
+    tiktok: "",
+  };
+}
+
+function asFormContacts(people: ContactPerson[]): ContactPerson[] {
+  return withSinglePrimary(
+    people.map((person) => ({
+      ...person,
+      isPrimary: person.isPrimary === true,
+      instagram: person.instagram ?? "",
+      tiktok: person.tiktok ?? "",
+    }))
+  );
 }
 
 type ClientManagerSectionProps = {
@@ -123,6 +149,12 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
   const [isMergeModalOpen, setIsMergeModalOpen] = useState(false);
   const [selectedSourceClient, setSelectedSourceClient] = useState<CrmClient | null>(null);
   const [mergeTargetId, setMergeTargetId] = useState("");
+  const [duplicateGroups, setDuplicateGroups] = useState<DuplicateClientRow[][] | null>(null);
+  const [duplicatesLoading, setDuplicatesLoading] = useState(false);
+  const [loginTarget, setLoginTarget] = useState<ContactPerson | null>(null);
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
   const [merging, setMerging] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [clientPendingDelete, setClientPendingDelete] = useState<CrmClient | null>(null);
@@ -259,7 +291,7 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
       phone: client.phone,
       billing_address: client.billingAddress,
       lexoffice_id: client.lexofficeId,
-      contact_persons: client.contactPersons.length > 0 ? client.contactPersons : [],
+      contact_persons: asFormContacts(client.contactPersons),
       is_approved: client.isApproved,
       pricing_tier: client.pricingTier,
       instagram: client.instagram ?? "",
@@ -288,14 +320,125 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
   const addContactPerson = () => {
     setForm((prev) => ({
       ...prev,
-      contact_persons: [...prev.contact_persons, newContactPerson()],
+      contact_persons: [...prev.contact_persons, newContactPerson(prev.contact_persons.length === 0)],
     }));
+  };
+
+  const setPrimaryContact = (index: number) => {
+    setForm((prev) => ({
+      ...prev,
+      contact_persons: prev.contact_persons.map((person, personIndex) => ({
+        ...person,
+        isPrimary: personIndex === index,
+      })),
+    }));
+  };
+
+  const applyContactLogin = (contactId: string, userId: string | null, loginDisabled: boolean) => {
+    setForm((prev) => ({
+      ...prev,
+      contact_persons: prev.contact_persons.map((person) =>
+        person.id === contactId ? { ...person, userId, loginDisabled } : person
+      ),
+    }));
+  };
+
+  const openEnableLogin = (person: ContactPerson) => {
+    setLoginTarget(person);
+    setLoginEmail(person.email);
+    setLoginPassword("");
+  };
+
+  const submitEnableLogin = async () => {
+    if (!loginTarget) {
+      return;
+    }
+    setLoginBusy(true);
+    onError(null);
+    try {
+      const response = await fetch("/api/admin/crm/contacts/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          contactId: loginTarget.id,
+          email: loginEmail,
+          password: loginPassword,
+          action: "enable",
+        }),
+      });
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        userId?: string | null;
+        loginDisabled?: boolean;
+      } | null;
+      if (!response.ok || !json?.ok) {
+        throw new Error(json?.error ?? `Could not enable the login (${response.status})`);
+      }
+      applyContactLogin(loginTarget.id, json.userId ?? null, json.loginDisabled === true);
+      setLoginTarget(null);
+      onToast("Login enabled. No email was sent.");
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to enable the login.");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const disableContactLogin = async (person: ContactPerson) => {
+    setLoginBusy(true);
+    onError(null);
+    try {
+      const response = await fetch("/api/admin/crm/contacts/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ contactId: person.id, action: "disable" }),
+      });
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        userId?: string | null;
+        loginDisabled?: boolean;
+      } | null;
+      if (!response.ok || !json?.ok) {
+        throw new Error(json?.error ?? `Could not disable the login (${response.status})`);
+      }
+      applyContactLogin(person.id, json.userId ?? person.userId ?? null, true);
+      onToast("Login disabled. They can no longer sign in.");
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to disable the login.");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const loadDuplicates = async () => {
+    setDuplicatesLoading(true);
+    onError(null);
+    try {
+      const response = await fetch("/api/admin/crm/clients/duplicates", { credentials: "include" });
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        groups?: DuplicateClientRow[][];
+        error?: string;
+      } | null;
+      if (!response.ok) {
+        throw new Error(json?.error ?? `Could not load duplicates (${response.status})`);
+      }
+      setDuplicateGroups(json?.groups ?? []);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to load duplicate clients.");
+    } finally {
+      setDuplicatesLoading(false);
+    }
   };
 
   const removeContactPerson = (index: number) => {
     setForm((prev) => ({
       ...prev,
-      contact_persons: prev.contact_persons.filter((_, i) => i !== index),
+      contact_persons: asFormContacts(prev.contact_persons.filter((_, personIndex) => personIndex !== index)),
     }));
   };
 
@@ -606,6 +749,14 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
             </button>
             <button
               type="button"
+              onClick={() => void loadDuplicates()}
+              disabled={duplicatesLoading}
+              className="inline-flex h-10 items-center rounded-lg border border-zinc-700 bg-zinc-950 px-4 text-sm font-semibold text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+            >
+              {duplicatesLoading ? "Checking…" : "Possible duplicates"}
+            </button>
+            <button
+              type="button"
               onClick={openCreateModal}
               className="inline-flex h-10 items-center rounded-lg bg-violet-600 px-4 text-sm font-semibold text-white hover:bg-violet-500"
             >
@@ -659,6 +810,65 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
                 </li>
               ))}
             </ul>
+          </div>
+        ) : null}
+
+        {duplicateGroups ? (
+          <div className="mb-4 rounded-xl border border-zinc-700 bg-zinc-950/70 p-4">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-zinc-100">Same company name, separate client rows</h3>
+              <button
+                type="button"
+                onClick={() => setDuplicateGroups(null)}
+                className="inline-flex h-8 items-center rounded-lg border border-zinc-600 px-3 text-xs font-semibold text-zinc-200 hover:bg-zinc-800"
+              >
+                Hide
+              </button>
+            </div>
+            {duplicateGroups.length === 0 ? (
+              <p className="text-sm text-zinc-400">No clients share a company name.</p>
+            ) : (
+              <ul className="space-y-3">
+                {duplicateGroups.map((group) => (
+                  <li key={group.map((client) => client.id).join(":")} className="rounded-lg border border-zinc-800 p-3">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                      {group.length} rows
+                    </p>
+                    <ul className="mt-2 space-y-2">
+                      {group.map((row) => {
+                        const client = clients.find((item) => item.id === row.id);
+                        return (
+                          <li key={row.id} className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0 text-sm text-zinc-100">
+                              <span className="font-medium">{row.companyName}</span>
+                              <span className="ml-2 text-xs text-zinc-500">
+                                {row.taskCount} bookings · {row.contactCount} contacts
+                                {row.hasLogin ? " · login" : ""}
+                                {row.hasLexofficeId ? " · Lexware" : ""}
+                              </span>
+                            </div>
+                            {client ? (
+                              <button
+                                type="button"
+                                onClick={() => openMergeModal(client)}
+                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-zinc-600 px-3 text-xs font-semibold text-zinc-200 hover:bg-zinc-800"
+                              >
+                                <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
+                                Merge into…
+                              </button>
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="mt-3 text-xs text-zinc-500">
+              Nothing is merged until you confirm. Contacts and bookings move to the target. If both rows have a
+              login, both logins stay. Lexware is not changed.
+            </p>
           </div>
         ) : null}
 
@@ -755,6 +965,11 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
                           {client.contactPersons.map((cp) => (
                             <li key={cp.id} className="text-xs">
                               <span className="font-medium text-zinc-200">{cp.name}</span>
+                              {cp.isPrimary ? (
+                                <span className="ml-1 rounded-full bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-200">
+                                  Primary
+                                </span>
+                              ) : null}
                               {cp.role ? (
                                 <span className="ml-1 text-zinc-500">({cp.role})</span>
                               ) : null}
@@ -1021,11 +1236,58 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
                             className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-violet-500"
                           />
                           <input
-                            placeholder="Role (e.g. CEO, PM)"
+                            placeholder="Role (e.g. agent, CEO)"
                             value={cp.role}
                             onChange={(e) => updateContactPerson(index, "role", e.target.value)}
                             className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-violet-500 sm:col-span-2"
                           />
+                          <input
+                            placeholder="Instagram (optional)"
+                            value={cp.instagram}
+                            onChange={(e) => updateContactPerson(index, "instagram", e.target.value)}
+                            className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-violet-500"
+                          />
+                          <input
+                            placeholder="TikTok (optional)"
+                            value={cp.tiktok}
+                            onChange={(e) => updateContactPerson(index, "tiktok", e.target.value)}
+                            className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-violet-500"
+                          />
+                          <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-300 sm:col-span-2">
+                            <input
+                              type="radio"
+                              name="client-primary-contact"
+                              checked={cp.isPrimary}
+                              onChange={() => setPrimaryContact(index)}
+                            />
+                            Primary contact for Lexware and new bookings
+                          </label>
+                          <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+                            {cp.userId && !cp.loginDisabled ? (
+                              <button
+                                type="button"
+                                onClick={() => void disableContactLogin(cp)}
+                                disabled={loginBusy}
+                                className="inline-flex h-8 items-center rounded-lg border border-zinc-600 px-3 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                              >
+                                Disable login
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openEnableLogin(cp)}
+                                disabled={loginBusy}
+                                className="inline-flex h-8 items-center rounded-lg border border-violet-500/40 px-3 text-xs font-semibold text-violet-100 hover:bg-violet-500/10 disabled:opacity-50"
+                              >
+                                {cp.loginDisabled ? "Enable login" : "Enable login"}
+                              </button>
+                            )}
+                            {cp.userId ? (
+                              <span className="text-[11px] text-zinc-500">
+                                {cp.loginDisabled ? "Login disabled" : "Login on"}
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
                       </div>
                     ))}
@@ -1201,6 +1463,66 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
         </div>
       ) : null}
 
+      {loginTarget ? (
+        <div className="fixed inset-0 z-[160] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="contact-login-title"
+            className="w-full max-w-lg rounded-2xl border border-zinc-700 bg-zinc-900 p-6 shadow-2xl"
+          >
+            <h3 id="contact-login-title" className="text-lg font-semibold text-white">
+              Enable login
+            </h3>
+            <p className="mt-2 text-sm text-zinc-300">
+              {loginTarget.name.trim() || "This contact"} can sign in with the email and password below. No email
+              is sent.
+            </p>
+            <label className="mt-5 block text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              Email
+              <input
+                type="email"
+                value={loginEmail}
+                onChange={(event) => setLoginEmail(event.target.value)}
+                className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-violet-500"
+              />
+            </label>
+            <label className="mt-4 block text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              Password
+              <input
+                type="password"
+                value={loginPassword}
+                onChange={(event) => setLoginPassword(event.target.value)}
+                autoComplete="off"
+                className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-violet-500"
+              />
+            </label>
+            <p className="mt-3 text-xs text-zinc-500">
+              A primary contact, and the existing agency login, can see every booking. Any other contact sees only
+              bookings assigned to them. They see this agency&apos;s prices, not the pricing tier name.
+            </p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setLoginTarget(null)}
+                disabled={loginBusy}
+                className="rounded-lg border border-zinc-700 px-4 py-2 text-sm font-semibold text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void submitEnableLogin()}
+                disabled={loginBusy}
+                className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+              >
+                {loginBusy ? "Enabling…" : "Enable login"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {isMergeModalOpen && selectedSourceClient ? (
         <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
           <div
@@ -1237,7 +1559,8 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
             </label>
 
             <p className="mt-3 text-xs text-zinc-500">
-              Linked Kanban tasks will move to the target client and use its company name for billing totals.
+              Contacts and bookings move onto the target. The source row is removed after that. Lexware is not
+              changed. If both clients have a website login, those logins stay on the target as contact logins.
             </p>
 
             <div className="mt-6 flex justify-end gap-3">

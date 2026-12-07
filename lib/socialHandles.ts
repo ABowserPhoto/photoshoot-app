@@ -154,35 +154,36 @@ export function normalizeSocialHandle(raw: unknown, platform: SocialPlatform): N
   return { ok: true, handle: `@${candidate}` };
 }
 
-function firstKnownHandle(
-  primary: unknown,
-  fallback: unknown,
-  platform: SocialPlatform
-): string | null {
-  const booking = normalizeSocialHandle(primary, platform);
-  if (booking.ok && booking.handle) {
-    return booking.handle;
-  }
-  const client = normalizeSocialHandle(fallback, platform);
-  if (client.ok && client.handle) {
-    return client.handle;
+function firstKnownHandle(platform: SocialPlatform, ...values: unknown[]): string | null {
+  for (const value of values) {
+    const parsed = normalizeSocialHandle(value, platform);
+    if (parsed.ok && parsed.handle) {
+      return parsed.handle;
+    }
   }
   return null;
 }
 
 /**
- * Booking handle wins when it normalizes to an @handle.
- * Otherwise the client profile handle is used. Each network falls back on its own.
+ * Portrait and other captions prefer the booking's selected contact, then the
+ * booking's own handle, then the client profile. Each network falls back on its own.
  */
 export function resolveShootSocialHandles(input: {
+  contactInstagram?: unknown;
+  contactTiktok?: unknown;
   bookingInstagram?: unknown;
   bookingTiktok?: unknown;
   clientInstagram?: unknown;
   clientTiktok?: unknown;
 }): { instagram: string | null; tiktok: string | null } {
   return {
-    instagram: firstKnownHandle(input.bookingInstagram, input.clientInstagram, "instagram"),
-    tiktok: firstKnownHandle(input.bookingTiktok, input.clientTiktok, "tiktok"),
+    instagram: firstKnownHandle(
+      "instagram",
+      input.contactInstagram,
+      input.bookingInstagram,
+      input.clientInstagram
+    ),
+    tiktok: firstKnownHandle("tiktok", input.contactTiktok, input.bookingTiktok, input.clientTiktok),
   };
 }
 

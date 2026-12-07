@@ -19,7 +19,7 @@ function enqueueLexofficeRequest<T>(operation: () => Promise<T>): Promise<T> {
   return next;
 }
 
-async function lexofficeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+export async function lexofficeApiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   return enqueueLexofficeRequest(async () => {
     let lastResponse: Response | undefined;
 
@@ -217,7 +217,7 @@ async function fetchLexofficeVoucherListPage(params: {
     sort: "voucherDate,ASC",
   });
 
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/voucherlist?${searchParams.toString()}`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/voucherlist?${searchParams.toString()}`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -280,7 +280,7 @@ export async function getLexofficeContactEmail(contactId: string): Promise<strin
   }
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/contacts/${encodeURIComponent(trimmedId)}`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts/${encodeURIComponent(trimmedId)}`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -465,7 +465,7 @@ export async function findLexofficeContactByEmail(email: string): Promise<string
   }
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(
+  const response = await lexofficeApiFetch(
     `${LEXOFFICE_API_BASE_URL}/contacts?email=${encodeURIComponent(trimmedEmail)}&customer=true`,
     {
       method: "GET",
@@ -543,7 +543,7 @@ export async function createLexofficeContact(data: CreateLexofficeContactData): 
       };
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/contacts`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -698,7 +698,7 @@ function buildLexofficeInvoicePayload(invoiceData: CreateLexofficeInvoiceData) {
 }
 
 async function fetchInvoiceDocumentFileId(apiKey: string, invoiceId: string): Promise<string | null> {
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/invoices/${encodeURIComponent(invoiceId)}/document`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/invoices/${encodeURIComponent(invoiceId)}/document`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -730,7 +730,7 @@ export async function createLexofficeInvoice(
   const requestUrl = `${LEXOFFICE_API_BASE_URL}/invoices${finalize ? "?finalize=true" : ""}`;
   const requestBody = buildLexofficeInvoicePayload(invoiceData);
 
-  const response = await lexofficeFetch(requestUrl, {
+  const response = await lexofficeApiFetch(requestUrl, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -798,7 +798,7 @@ export async function getLexofficeInvoice(invoiceId: string): Promise<LexofficeI
   }
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/invoices/${encodeURIComponent(trimmedId)}`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/invoices/${encodeURIComponent(trimmedId)}`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -851,7 +851,7 @@ export async function getLexofficePdfBuffer(documentFileId: string): Promise<Buf
   }
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(
+  const response = await lexofficeApiFetch(
     `${LEXOFFICE_API_BASE_URL}/files/${encodeURIComponent(trimmedId)}`,
     {
       method: "GET",
@@ -919,7 +919,7 @@ export async function uploadLexofficeVoucherFile(
   // Official Lexoffice files endpoint field name is `type` with value `voucher`.
   form.append("type", "voucher");
 
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/files`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/files`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,

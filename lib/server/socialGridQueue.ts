@@ -279,7 +279,7 @@ async function loadShootHandles(
 ): Promise<{ instagram: string | null; tiktok: string | null } | { error: string }> {
   const taskResult = await supabase
     .from("tasks")
-    .select("client_id, company_name, instagram, tiktok")
+    .select("client_id, contact_id, company_name, instagram, tiktok")
     .eq("id", taskId)
     .maybeSingle();
 
@@ -292,8 +292,26 @@ async function loadShootHandles(
 
   const task = (taskResult.data ?? null) as (ShootHandleRow & {
     client_id?: string | null;
+    contact_id?: string | null;
     company_name?: string | null;
   }) | null;
+
+  let contact: ShootHandleRow | null = null;
+  const contactId = typeof task?.contact_id === "string" ? task.contact_id : "";
+  if (contactId) {
+    const contactResult = await supabase
+      .from("contacts")
+      .select("instagram, tiktok")
+      .eq("id", contactId)
+      .maybeSingle();
+    if (contactResult.error) {
+      if (!isMissingSocialColumn(contactResult.error.message)) {
+        return { error: `Could not load contact social handles: ${contactResult.error.message}` };
+      }
+    } else {
+      contact = (contactResult.data as ShootHandleRow | null) ?? null;
+    }
+  }
 
   let client: ShootHandleRow | null = null;
   const clientId = typeof task?.client_id === "string" ? task.client_id : "";
@@ -317,6 +335,8 @@ async function loadShootHandles(
   }
 
   return resolveShootSocialHandles({
+    contactInstagram: contact?.instagram,
+    contactTiktok: contact?.tiktok,
     bookingInstagram: task?.instagram,
     bookingTiktok: task?.tiktok,
     clientInstagram: client?.instagram,
