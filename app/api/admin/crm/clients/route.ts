@@ -13,6 +13,7 @@ import { loadReminderDatesByCompanyId } from "@/lib/server/contactReminderDates"
 import { deleteCrmClient } from "@/lib/server/deleteCrmClient";
 import { getAdminAreaAuth } from "@/lib/server/getAdminAreaAuth";
 import { pushClientToLexoffice, type ContactPerson } from "@/lib/server/lexofficeContacts";
+import { readSocialHandleField, type SocialPlatform } from "@/lib/socialHandles";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -33,6 +34,8 @@ type ClientRow = {
   is_approved?: boolean | null;
   user_id?: string | null;
   pricing_tier?: string | null;
+  instagram?: string | null;
+  tiktok?: string | null;
 };
 
 export type CrmClientRecord = {
@@ -49,6 +52,8 @@ export type CrmClientRecord = {
   isApproved: boolean;
   hasLogin: boolean;
   pricingTier: PricingTier | null;
+  instagram: string;
+  tiktok: string;
 };
 
 function serviceSupabase() {
@@ -113,6 +118,8 @@ function mapClientRow(
     isApproved: row.is_approved === true,
     hasLogin: Boolean(row.user_id?.trim()),
     pricingTier: parsePricingTier(row.pricing_tier),
+    instagram: row.instagram?.trim() ?? "",
+    tiktok: row.tiktok?.trim() ?? "",
   };
 }
 
@@ -166,7 +173,23 @@ type ClientUpsertBody = {
   contact_persons?: unknown;
   is_approved?: unknown;
   pricing_tier?: unknown;
+  instagram?: unknown;
+  tiktok?: unknown;
 };
+
+function readOptionalSocialHandle(
+  body: ClientUpsertBody,
+  platform: SocialPlatform
+): { ok: true; present: false } | { ok: true; present: true; handle: string | null } | { ok: false; error: string } {
+  if (!Object.prototype.hasOwnProperty.call(body, platform)) {
+    return { ok: true, present: false };
+  }
+  const parsed = readSocialHandleField(body[platform], platform);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  return { ok: true, present: true, handle: parsed.handle };
+}
 
 export async function POST(request: Request) {
   const access = await assertModuleAccess("crm");
@@ -194,6 +217,15 @@ export async function POST(request: Request) {
     );
   }
 
+  const instagramField = readOptionalSocialHandle(body, "instagram");
+  if (!instagramField.ok) {
+    return NextResponse.json({ error: instagramField.error }, { status: 400 });
+  }
+  const tiktokField = readOptionalSocialHandle(body, "tiktok");
+  if (!tiktokField.ok) {
+    return NextResponse.json({ error: tiktokField.error }, { status: 400 });
+  }
+
   const lexofficeId =
     typeof body.lexoffice_id === "string" ? body.lexoffice_id.trim() || null : null;
   const contactPersons = safeContactPersons(body.contact_persons);
@@ -207,6 +239,8 @@ export async function POST(request: Request) {
     lexoffice_id: lexofficeId,
     lexoffice_contact_id: lexofficeId,
     contact_persons: contactPersons,
+    ...(instagramField.present ? { instagram: instagramField.handle } : {}),
+    ...(tiktokField.present ? { tiktok: tiktokField.handle } : {}),
   };
 
   const clientId = typeof body.id === "string" ? body.id.trim() : "";
