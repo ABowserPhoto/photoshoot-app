@@ -9,17 +9,19 @@ import {
   startOfWeekMondayBerlin,
 } from "@/lib/schedulerTimezone";
 import {
-  buildImmobilienSocialCaption,
-  buildSocialCaptionSeed,
+  buildQueuedSocialCaption,
   profileMatchesRoute,
   resolveSocialCategoryRoute,
+  type SocialCaptionPlatform,
   type SocialCategoryRoute,
 } from "@/lib/socialCategoryRouting";
+import { resolveShootSocialHandles } from "@/lib/socialHandles";
 
 export type QueuedSocialPost = {
   id: string;
   profileId: string;
   handle: string;
+  platform: SocialCaptionPlatform;
   fileUrl: string;
   absoluteIndex: number;
   scheduledAt: string | null;
@@ -39,6 +41,7 @@ type SocialProfileMatch = {
   id: string;
   handle: string;
   clientName: string;
+  platform: SocialCaptionPlatform;
 };
 
 function asDayNumbers(raw: unknown): number[] {
@@ -179,10 +182,31 @@ export function computeScheduledAtsForNewSlots(
   return results;
 }
 
-export async function resolveProfileForCategory(
+function captionPlatform(value: unknown): SocialCaptionPlatform | null {
+  if (typeof value !== "string") {
+    return "instagram";
+  }
+  const platform = value.trim().toLowerCase();
+  if (!platform || platform === "instagram") {
+    return "instagram";
+  }
+  if (platform === "tiktok" || platform === "tik tok") {
+    return "tiktok";
+  }
+  return null;
+}
+
+function isMissingSocialColumn(message: string): boolean {
+  return /instagram|tiktok/i.test(message) && /column|schema|Could not find/i.test(message);
+}
+
+async function loadCategoryProfiles(
   supabase: SupabaseClient,
   photoshootType: string
-): Promise<{ route: SocialCategoryRoute; profile: SocialProfileMatch } | { route: SocialCategoryRoute; error: string }> {
+): Promise<
+  | { route: SocialCategoryRoute; instagram: SocialProfileMatch; tiktok: SocialProfileMatch | null }
+  | { route: SocialCategoryRoute; error: string }
+> {
   const route = resolveSocialCategoryRoute(photoshootType);
 
   const { data, error } = await supabase
@@ -194,66 +218,127 @@ export async function resolveProfileForCategory(
     return { route, error: `Could not load social profiles: ${error.message}` };
   }
 
-  const profiles: SocialProfileMatch[] = (data ?? [])
-    .filter((row) => {
-      const platform = typeof row.platform === "string" ? row.platform.trim().toLowerCase() : "";
-      return !platform || platform === "instagram";
-    })
-    .map((row) => {
-      const clientJoin = row.social_clients as { name?: string } | { name?: string }[] | null;
-      const clientName = Array.isArray(clientJoin)
-        ? (clientJoin[0]?.name ?? "")
-        : (clientJoin?.name ?? "");
-      return {
-        id: String(row.id),
-        handle: typeof row.handle === "string" ? row.handle : "",
-        clientName,
-      };
+  const profiles: SocialProfileMatch[] = [];
+  for (const row of data ?? []) {
+    const platform = captionPlatform(row.platform);
+    if (!platform) {
+      continue;
+    }
+    const clientJoin = row.social_clients as { name?: string } | { name?: string }[] | null;
+    const clientName = Array.isArray(clientJoin)
+      ? (clientJoin[0]?.name ?? "")
+      : (clientJoin?.name ?? "");
+    profiles.push({
+      id: String(row.id),
+      handle: typeof row.handle === "string" ? row.handle : "",
+      clientName,
+      platform,
     });
+  }
 
-  const preferred =
-    profiles.find((profile) => profileMatchesRoute(route, profile) && Boolean(profile.handle)) ??
-    profiles.find((profile) => profileMatchesRoute(route, profile));
+  const matchFor = (platform: SocialCaptionPlatform): SocialProfileMatch | null => {
+    const candidates = profiles.filter((profile) => profile.platform === platform);
+    return (
+      candidates.find((profile) => profileMatchesRoute(route, profile) && Boolean(profile.handle)) ??
+      candidates.find((profile) => profileMatchesRoute(route, profile)) ??
+      null
+    );
+  };
 
-  if (!preferred) {
+  const instagram = matchFor("instagram");
+  if (!instagram) {
     return {
       route,
       error: `No social profile matched category "${route.categoryLabel}". Link a profile handle such as ${route.handleTokens[0]}.`,
     };
   }
 
-  return { route, profile: preferred };
+  return { route, instagram, tiktok: matchFor("tiktok") };
 }
 
-export async function queueDeliverablesToSocialGrid(input: {
-  supabase: SupabaseClient;
-  photoshootType: string;
-  clientName: string;
-  shootLocation: string;
-  /** Stored booking title (`Category - Client - Street, City`). Used for Immobilien city captions. */
-  bookingTitle?: string;
-  /** Public URLs in the social_media bucket (uploaded client-side). */
-  fileUrls: string[];
-  taskId: string;
-}): Promise<{ ok: true; posts: QueuedSocialPost[]; route: SocialCategoryRoute; handle: string } | { ok: false; error: string; route: SocialCategoryRoute }> {
-  const resolved = await resolveProfileForCategory(input.supabase, input.photoshootType);
+export async function resolveProfileForCategory(
+  supabase: SupabaseClient,
+  photoshootType: string
+): Promise<{ route: SocialCategoryRoute; profile: SocialProfileMatch } | { route: SocialCategoryRoute; error: string }> {
+  const resolved = await loadCategoryProfiles(supabase, photoshootType);
   if ("error" in resolved) {
-    return { ok: false, error: resolved.error, route: resolved.route };
+    return resolved;
+  }
+  return { route: resolved.route, profile: resolved.instagram };
+}
+
+type ShootHandleRow = {
+  instagram?: string | null;
+  tiktok?: string | null;
+};
+
+async function loadShootHandles(
+  supabase: SupabaseClient,
+  taskId: string,
+  clientName: string
+): Promise<{ instagram: string | null; tiktok: string | null } | { error: string }> {
+  const taskResult = await supabase
+    .from("tasks")
+    .select("client_id, company_name, instagram, tiktok")
+    .eq("id", taskId)
+    .maybeSingle();
+
+  if (taskResult.error) {
+    if (isMissingSocialColumn(taskResult.error.message)) {
+      return { instagram: null, tiktok: null };
+    }
+    return { error: `Could not load booking social handles: ${taskResult.error.message}` };
   }
 
-  const { route, profile } = resolved;
-  if (input.fileUrls.length === 0) {
-    return { ok: true, posts: [], route, handle: profile.handle };
+  const task = (taskResult.data ?? null) as (ShootHandleRow & {
+    client_id?: string | null;
+    company_name?: string | null;
+  }) | null;
+
+  let client: ShootHandleRow | null = null;
+  const clientId = typeof task?.client_id === "string" ? task.client_id : "";
+  const companyName =
+    (typeof task?.company_name === "string" ? task.company_name.trim() : "") || clientName.trim();
+
+  if (clientId || companyName) {
+    const clientQuery = supabase.from("clients").select("instagram, tiktok");
+    const clientResult = clientId
+      ? await clientQuery.eq("id", clientId).maybeSingle()
+      : await clientQuery.eq("company_name", companyName).limit(1);
+    if (clientResult.error) {
+      if (!isMissingSocialColumn(clientResult.error.message)) {
+        return { error: `Could not load client social handles: ${clientResult.error.message}` };
+      }
+    } else if (Array.isArray(clientResult.data)) {
+      client = (clientResult.data[0] as ShootHandleRow | undefined) ?? null;
+    } else {
+      client = (clientResult.data as ShootHandleRow | null) ?? null;
+    }
   }
 
+  return resolveShootSocialHandles({
+    bookingInstagram: task?.instagram,
+    bookingTiktok: task?.tiktok,
+    clientInstagram: client?.instagram,
+    clientTiktok: client?.tiktok,
+  });
+}
+
+async function queueProfilePosts(input: {
+  supabase: SupabaseClient;
+  profile: SocialProfileMatch;
+  fileUrls: string[];
+  caption: string;
+  route: SocialCategoryRoute;
+}): Promise<{ ok: true; posts: QueuedSocialPost[] } | { ok: false; error: string; route: SocialCategoryRoute }> {
   const { data: existingPosts, error: postsError } = await input.supabase
     .from("social_posts")
     .select("absolute_index, scheduled_at")
-    .eq("profile_id", profile.id)
+    .eq("profile_id", input.profile.id)
     .order("absolute_index", { ascending: true });
 
   if (postsError) {
-    return { ok: false, error: `Could not load existing social grid: ${postsError.message}`, route };
+    return { ok: false, error: `Could not load existing social grid: ${postsError.message}`, route: input.route };
   }
 
   const occupied = new Set(
@@ -268,7 +353,7 @@ export async function queueDeliverablesToSocialGrid(input: {
   const { data: ruleRow } = await input.supabase
     .from("social_rules")
     .select("start_date, posts_per_week, valid_days, start_time, end_time, min_interval_hours")
-    .eq("profile_id", profile.id)
+    .eq("profile_id", input.profile.id)
     .maybeSingle();
 
   const scheduledAts = computeScheduledAtsForNewSlots(
@@ -286,21 +371,6 @@ export async function queueDeliverablesToSocialGrid(input: {
     cursor += 1;
   }
 
-  const bookingTitle =
-    input.bookingTitle?.trim() ||
-    [input.photoshootType, input.clientName, input.shootLocation]
-      .map((part) => part.trim())
-      .filter(Boolean)
-      .join(" - ");
-  const captionSeed =
-    route.categoryLabel === "Immobilien"
-      ? buildImmobilienSocialCaption(bookingTitle)
-      : buildSocialCaptionSeed({
-          clientName: input.clientName,
-          shootLocation: input.shootLocation,
-          photoshootType: input.photoshootType,
-        });
-
   const queued: QueuedSocialPost[] = [];
 
   for (let i = 0; i < input.fileUrls.length; i += 1) {
@@ -310,10 +380,10 @@ export async function queueDeliverablesToSocialGrid(input: {
     const status = scheduledAt ? "scheduled" : "pending";
 
     const insertPayload = {
-      profile_id: profile.id,
+      profile_id: input.profile.id,
       absolute_index: absoluteIndex,
       file_url: fileUrl,
-      caption: captionSeed,
+      caption: input.caption,
       scheduled_at: scheduledAt,
       status,
       is_custom_schedule: false,
@@ -322,7 +392,8 @@ export async function queueDeliverablesToSocialGrid(input: {
 
     let inserted = await input.supabase.from("social_posts").insert(insertPayload).select("id").single();
     if (inserted.error && /post_type|column|schema|Could not find/i.test(inserted.error.message)) {
-      const { post_type: _postType, ...withoutPostType } = insertPayload;
+      const withoutPostType = { ...insertPayload };
+      delete withoutPostType.post_type;
       inserted = await input.supabase.from("social_posts").insert(withoutPostType).select("id").single();
     }
 
@@ -330,14 +401,15 @@ export async function queueDeliverablesToSocialGrid(input: {
       return {
         ok: false,
         error: `Could not create social_posts row: ${inserted.error?.message ?? "empty response"}`,
-        route,
+        route: input.route,
       };
     }
 
     queued.push({
       id: String(inserted.data.id),
-      profileId: profile.id,
-      handle: profile.handle,
+      profileId: input.profile.id,
+      handle: input.profile.handle,
+      platform: input.profile.platform,
       fileUrl,
       absoluteIndex,
       scheduledAt,
@@ -345,5 +417,68 @@ export async function queueDeliverablesToSocialGrid(input: {
     });
   }
 
-  return { ok: true, posts: queued, route, handle: profile.handle };
+  return { ok: true, posts: queued };
+}
+
+export async function queueDeliverablesToSocialGrid(input: {
+  supabase: SupabaseClient;
+  photoshootType: string;
+  clientName: string;
+  shootLocation: string;
+  /** Stored booking title (`Category - Client - Street, City`). Used for Immobilien city captions. */
+  bookingTitle?: string;
+  /** Public URLs in the social_media bucket (uploaded client-side). */
+  fileUrls: string[];
+  taskId: string;
+}): Promise<{ ok: true; posts: QueuedSocialPost[]; route: SocialCategoryRoute; handle: string } | { ok: false; error: string; route: SocialCategoryRoute }> {
+  const resolved = await loadCategoryProfiles(input.supabase, input.photoshootType);
+  if ("error" in resolved) {
+    return { ok: false, error: resolved.error, route: resolved.route };
+  }
+
+  const { route, instagram, tiktok } = resolved;
+  if (input.fileUrls.length === 0) {
+    return { ok: true, posts: [], route, handle: instagram.handle };
+  }
+
+  const handles = await loadShootHandles(input.supabase, input.taskId, input.clientName);
+  if ("error" in handles) {
+    return { ok: false, error: handles.error, route };
+  }
+
+  const bookingTitle =
+    input.bookingTitle?.trim() ||
+    [input.photoshootType, input.clientName, input.shootLocation]
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .join(" - ");
+
+  const targets = [instagram, ...(tiktok ? [tiktok] : [])];
+  const queued: QueuedSocialPost[] = [];
+
+  for (const profile of targets) {
+    const caption = buildQueuedSocialCaption({
+      platform: profile.platform,
+      photoshootType: input.photoshootType,
+      clientName: input.clientName,
+      shootLocation: input.shootLocation,
+      bookingTitle,
+      instagramHandle: handles.instagram,
+      tiktokHandle: handles.tiktok,
+      includeTikTokAlongside: profile.platform === "instagram" && !tiktok,
+    });
+    const inserted = await queueProfilePosts({
+      supabase: input.supabase,
+      profile,
+      fileUrls: input.fileUrls,
+      caption,
+      route,
+    });
+    if (!inserted.ok) {
+      return inserted;
+    }
+    queued.push(...inserted.posts);
+  }
+
+  return { ok: true, posts: queued, route, handle: instagram.handle };
 }

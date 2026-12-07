@@ -111,11 +111,21 @@ export async function POST(request: Request) {
     );
   }
 
+  const accountHandles = [
+    ...new Set(result.posts.map((post) => post.handle.trim()).filter(Boolean)),
+  ];
+  const accountLabel =
+    accountHandles.length > 0
+      ? accountHandles.map((handle) => (handle.startsWith("@") ? handle : `@${handle}`)).join(" and ")
+      : result.handle.startsWith("@")
+        ? result.handle
+        : `@${result.handle}`;
+
   return NextResponse.json({
     success: true,
     posts: result.posts,
     handle: result.handle,
     route: result.route,
-    message: `Queued ${result.posts.length} post(s) for @${result.handle}.`,
+    message: `Queued ${result.posts.length} post(s) for ${accountLabel}.`,
   });
 }
