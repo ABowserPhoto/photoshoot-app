@@ -40,6 +40,7 @@ export type CrmClient = {
   pricingTier: PricingTier | null;
   instagram: string;
   tiktok: string;
+  staffNote?: string;
 };
 
 type ClientFormState = {
@@ -699,7 +700,11 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
           targetId: mergeTargetId,
         }),
       });
-      const json = (await response.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      const json = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        discardedLexofficeId?: string | null;
+      } | null;
       if (!response.ok) {
         throw new Error(json?.error ?? `Merge failed (${response.status})`);
       }
@@ -707,7 +712,11 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
       setIsMergeModalOpen(false);
       setSelectedSourceClient(null);
       setMergeTargetId("");
-      onToast("Clients merged successfully!");
+      onToast(
+        json?.discardedLexofficeId
+          ? "Clients merged successfully! The other Lexware contact is in the staff note."
+          : "Clients merged successfully!"
+      );
       await loadClients();
     } catch (err) {
       onError(err instanceof Error ? err.message : "Failed to merge clients.");
@@ -994,7 +1003,12 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
                         </div>
                       ) : null}
                     </td>
-                    <td className="px-4 py-3 font-mono text-xs text-zinc-400">{client.lexofficeId || "—"}</td>
+                    <td className="px-4 py-3 font-mono text-xs text-zinc-400">
+                      <div>{client.lexofficeId || "—"}</div>
+                      {client.staffNote ? (
+                        <div className="mt-0.5 max-w-xs font-sans text-xs text-zinc-500">{client.staffNote}</div>
+                      ) : null}
+                    </td>
                     <td className="px-4 py-3 font-medium text-zinc-100">{formatEuro(client.lifetimeRevenue)}</td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-2">
@@ -1559,8 +1573,11 @@ export default function ClientManagerSection({ active, onToast, onError }: Clien
             </label>
 
             <p className="mt-3 text-xs text-zinc-500">
-              Contacts and bookings move onto the target. The source row is removed after that. Lexware is not
-              changed. If both clients have a website login, those logins stay on the target as contact logins.
+              Empty fields on the target are filled from the source. Where both have a value, the target keeps its
+              own. A different email or phone is kept on a contact. Contacts and bookings move onto the target. The
+              source row is removed after that. Lexware is not changed. If both have a different Lexware contact, the
+              target keeps its id and the other id is saved in a staff note. If both clients have a website login,
+              those logins stay on the target as contact logins.
             </p>
 
             <div className="mt-6 flex justify-end gap-3">

@@ -56,6 +56,7 @@ export type CrmClientRecord = {
   pricingTier: PricingTier | null;
   instagram: string;
   tiktok: string;
+  staffNote: string;
 };
 
 function serviceSupabase() {
@@ -112,7 +113,8 @@ function mapClientRow(
   row: ClientRow,
   ltvByCompany: Map<string, number>,
   reminderDatesByCompany: Map<string, string[]> = new Map(),
-  personsByCompany: Map<string, ContactPerson[]> = new Map()
+  personsByCompany: Map<string, ContactPerson[]> = new Map(),
+  staffNotesByClient: Map<string, string> = new Map()
 ): CrmClientRecord {
   const companyName = row.company_name?.trim() ?? "";
   const companyKey = normalizeCompanyKey(companyName);
@@ -132,6 +134,7 @@ function mapClientRow(
     pricingTier: parsePricingTier(row.pricing_tier),
     instagram: row.instagram?.trim() ?? "",
     tiktok: row.tiktok?.trim() ?? "",
+    staffNote: staffNotesByClient.get(row.id)?.trim() ?? "",
   };
 }
 
@@ -170,11 +173,39 @@ export async function GET() {
     loadReminderDatesByCompanyId(supabase),
     loadContactPersonsByCompany(supabase),
   ]);
+  let staffNotesByClient: Map<string, string>;
+  try {
+    staffNotesByClient = await loadStaffNotesByClient(supabase);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not load staff notes.";
+    return NextResponse.json({ error: message }, { status: 400 });
+  }
   const clients = ((clientsRes.data ?? []) as ClientRow[])
-    .map((row) => mapClientRow(row, ltvByCompany, reminderDatesByCompany, personsByCompany))
+    .map((row) => mapClientRow(row, ltvByCompany, reminderDatesByCompany, personsByCompany, staffNotesByClient))
     .sort((a, b) => a.companyName.localeCompare(b.companyName, "en"));
 
   return NextResponse.json({ ok: true, clients });
+}
+
+async function loadStaffNotesByClient(
+  supabase: NonNullable<ReturnType<typeof serviceSupabase>>
+): Promise<Map<string, string>> {
+  const notes = new Map<string, string>();
+  const { data, error } = await supabase.from("client_staff_notes").select("client_id, body");
+  if (error) {
+    if (/client_staff_notes|schema cache|Could not find/i.test(error.message)) {
+      return notes;
+    }
+    throw new Error(error.message);
+  }
+  for (const row of data ?? []) {
+    const clientId = typeof row.client_id === "string" ? row.client_id : "";
+    const body = typeof row.body === "string" ? row.body.trim() : "";
+    if (clientId && body) {
+      notes.set(clientId, body);
+    }
+  }
+  return notes;
 }
 
 const TASK_LTV_COLUMNS =
