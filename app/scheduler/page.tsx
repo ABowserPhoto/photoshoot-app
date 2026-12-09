@@ -475,6 +475,9 @@ export default function SchedulerPage() {
   const [hoveredSlot, setHoveredSlot] = useState<number | null>(null);
   const [draggingSlot, setDraggingSlot] = useState<number | null>(null);
   const [editingSlotIndex, setEditingSlotIndex] = useState<number | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [isDeletingPost, setIsDeletingPost] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [captionDraft, setCaptionDraft] = useState("");
   const [postTypeDraft, setPostTypeDraft] = useState<InstagramPostType>("FEED");
   const [useCustomSchedule, setUseCustomSchedule] = useState(false);
@@ -1195,6 +1198,8 @@ export default function SchedulerPage() {
           }
         });
     }
+    setDeleteConfirmOpen(false);
+    setDeleteError(null);
     setEditingSlotIndex(null);
     setIsGeneratingTags(false);
   };
@@ -1630,17 +1635,18 @@ export default function SchedulerPage() {
     })();
   };
 
-  const handleDeleteScheduledPost = (absoluteIndex: number) => {
-    if (!activeProfileId) {
+  const confirmDeleteScheduledPost = () => {
+    if (!activeProfileId || editingSlotIndex === null || isDeletingPost) {
       return;
     }
+    const absoluteIndex = editingSlotIndex;
     const target = slots[absoluteIndex];
     if (!target) {
       return;
     }
-    if (!window.confirm("Are you sure you want to delete this post?")) {
-      return;
-    }
+
+    setIsDeletingPost(true);
+    setDeleteError(null);
 
     void (async () => {
       try {
@@ -1649,7 +1655,6 @@ export default function SchedulerPage() {
           throw new Error(result.error);
         }
 
-        const wasEditing = editingSlotIndex === absoluteIndex;
         updateActiveData((data) => {
           if (absoluteIndex < 0 || absoluteIndex >= data.slots.length) {
             return data;
@@ -1658,11 +1663,10 @@ export default function SchedulerPage() {
           nextSlots[absoluteIndex] = null;
           return { ...data, slots: nextSlots };
         });
-        if (wasEditing) {
-          setEditingSlotIndex(null);
-          setCaptionDraft("");
-          setIsGeneratingTags(false);
-        }
+        setEditingSlotIndex(null);
+        setCaptionDraft("");
+        setIsGeneratingTags(false);
+        setDeleteConfirmOpen(false);
 
         if (target.fileUrl.startsWith("blob:")) {
           URL.revokeObjectURL(target.fileUrl);
@@ -1676,7 +1680,11 @@ export default function SchedulerPage() {
           absoluteIndex,
           error,
         });
-        setPersistenceError(error instanceof Error ? error.message : "Could not delete post.");
+        const message = error instanceof Error ? error.message : "Could not delete post.";
+        setDeleteError(message);
+        setPersistenceError(message);
+      } finally {
+        setIsDeletingPost(false);
       }
     })();
   };
@@ -2239,8 +2247,11 @@ export default function SchedulerPage() {
                       isDragging={draggingSlot === absoluteIndex}
                       draggingSlot={draggingSlot}
                       scheduledLabel={label}
-                      onDelete={handleDeleteScheduledPost}
-                      onEdit={setEditingSlotIndex}
+                      onEdit={(index) => {
+                        setDeleteConfirmOpen(false);
+                        setDeleteError(null);
+                        setEditingSlotIndex(index);
+                      }}
                       onNativeDrop={handleDrop}
                       platformIcon={getPlatformIcon}
                       engagement={
@@ -2408,55 +2419,127 @@ export default function SchedulerPage() {
                 </button>
                 <div className="text-xs text-zinc-500" />
               </div>
-              <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <button
                   type="button"
                   onClick={() => {
-                    setEditingSlotIndex(null);
-                    setIsGeneratingTags(false);
+                    setDeleteError(null);
+                    setDeleteConfirmOpen(true);
                   }}
-                  className="rounded border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-semibold text-zinc-300 hover:bg-zinc-800"
+                  disabled={isDeletingPost || isPublishing || isPublishingTikTok || isSavingSchedule}
+                  className="w-full rounded border border-red-500/50 bg-zinc-900 px-4 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
                 >
-                  Cancel
+                  Delete post
                 </button>
-                <button
-                  type="button"
-                  onClick={handlePublishNow}
-                  disabled={isPublishing || isPublishingTikTok}
-                  className="rounded border border-fuchsia-500 bg-gradient-to-r from-fuchsia-600 to-pink-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:from-fuchsia-500 hover:to-pink-500 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {isPublishing ? "Publishing…" : "🚀 Publish to Instagram"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handlePublishTikTok()}
-                  disabled={
-                    isPublishingTikTok ||
-                    isPublishing ||
-                    !editingSlot ||
-                    !activeProfile ||
-                    !hasTikTokConnected(activeProfile) ||
-                    !isSchedulerMp4VideoUrl(editingSlot.fileUrl)
-                  }
-                  className="rounded border border-cyan-500/70 bg-cyan-950/50 px-4 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-900/50 disabled:cursor-not-allowed disabled:opacity-45"
-                  title={
-                    !activeProfile || !hasTikTokConnected(activeProfile)
-                      ? "Connect TikTok via Manage Connections first"
-                      : editingSlot && !isSchedulerMp4VideoUrl(editingSlot.fileUrl)
-                        ? "Requires a public .mp4 file URL"
-                        : undefined
-                  }
-                >
-                  {isPublishingTikTok ? "Publishing…" : "🎵 Publish to TikTok"}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveCaption}
-                  className="rounded border border-blue-500 bg-blue-500/90 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
-                >
-                  Save Caption
-                </button>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteConfirmOpen(false);
+                      setDeleteError(null);
+                      setEditingSlotIndex(null);
+                      setIsGeneratingTags(false);
+                    }}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-semibold text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePublishNow}
+                    disabled={isPublishing || isPublishingTikTok}
+                    className="rounded border border-fuchsia-500 bg-gradient-to-r from-fuchsia-600 to-pink-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:from-fuchsia-500 hover:to-pink-500 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isPublishing ? "Publishing…" : "🚀 Publish to Instagram"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handlePublishTikTok()}
+                    disabled={
+                      isPublishingTikTok ||
+                      isPublishing ||
+                      !editingSlot ||
+                      !activeProfile ||
+                      !hasTikTokConnected(activeProfile) ||
+                      !isSchedulerMp4VideoUrl(editingSlot.fileUrl)
+                    }
+                    className="rounded border border-cyan-500/70 bg-cyan-950/50 px-4 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-900/50 disabled:cursor-not-allowed disabled:opacity-45"
+                    title={
+                      !activeProfile || !hasTikTokConnected(activeProfile)
+                        ? "Connect TikTok via Manage Connections first"
+                        : editingSlot && !isSchedulerMp4VideoUrl(editingSlot.fileUrl)
+                          ? "Requires a public .mp4 file URL"
+                          : undefined
+                    }
+                  >
+                    {isPublishingTikTok ? "Publishing…" : "🎵 Publish to TikTok"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveCaption}
+                    className="rounded border border-blue-500 bg-blue-500/90 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                  >
+                    Save Caption
+                  </button>
+                </div>
               </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {deleteConfirmOpen && editingSlot ? (
+        <div
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!isDeletingPost) {
+              setDeleteConfirmOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-post-title"
+            aria-describedby="delete-post-description"
+            onClick={(event) => event.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-white/10 bg-zinc-900 p-6 shadow-2xl"
+          >
+            <h3 id="delete-post-title" className="text-lg font-semibold text-zinc-100">
+              Delete post
+            </h3>
+            <p id="delete-post-description" className="mt-1 text-sm leading-relaxed text-zinc-400">
+              This removes the post from the scheduler and its publish queue only. If it is already on
+              Instagram or TikTok, it stays there.
+            </p>
+            {editingSlot.status === "scheduled_with_meta" || editingSlot.metaCreationId ? (
+              <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+                Instagram already has a publish time for this post. Deleting it here does not cancel that,
+                and does not remove anything live.
+              </p>
+            ) : null}
+            {deleteError ? (
+              <p className="mt-3 text-xs leading-relaxed text-red-300" role="alert">
+                {deleteError}
+              </p>
+            ) : null}
+            <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmOpen(false)}
+                disabled={isDeletingPost}
+                className="rounded-lg border border-zinc-700 px-4 py-2 text-sm font-semibold text-zinc-300 transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteScheduledPost}
+                disabled={isDeletingPost}
+                className="rounded-lg border border-red-500/50 bg-red-950/40 px-4 py-2 text-sm font-semibold text-red-100 transition hover:bg-red-950/70 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {isDeletingPost ? "Deleting…" : "Delete post"}
+              </button>
             </div>
           </div>
         </div>
