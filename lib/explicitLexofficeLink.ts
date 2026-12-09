@@ -49,6 +49,19 @@ type NameStep = {
   continueWhenTaken: boolean;
 };
 
+export function emailCandidatesFor(
+  email: string,
+  candidates: LexofficeContactCandidate[]
+): LexofficeContactCandidate[] {
+  const target = email.trim().toLowerCase();
+  return activeLexofficeCandidates(candidates).filter((candidate) => {
+    if (!candidate.emails || candidate.emails.length === 0) {
+      return true;
+    }
+    return candidate.emails.some((value) => value.trim().toLowerCase() === target);
+  });
+}
+
 function oneMatch(
   matches: LexofficeContactCandidate[],
   via: ExplicitLexofficeVia,
@@ -183,7 +196,7 @@ export async function runExplicitLexofficeLinks(input: {
     let personNameMatches: LexofficeContactCandidate[] = [];
     try {
       if (client.email.trim().length >= 3) {
-        emailMatches = await input.lookupEmail(client.email.trim());
+        emailMatches = emailCandidatesFor(client.email, await input.lookupEmail(client.email.trim()));
       }
       const emailActive = activeLexofficeCandidates(emailMatches);
       if (emailActive.length === 0 && companyName) {

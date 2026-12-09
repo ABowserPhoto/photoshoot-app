@@ -4,6 +4,8 @@ export type LexofficeContactCandidate = {
   id: string;
   name: string;
   archived?: boolean;
+  /** Present when the Lexware list included addresses. Empty means the list did not say. */
+  emails?: string[];
 };
 
 export type LexofficeMatchVia = "email" | "name";
@@ -27,7 +29,12 @@ export function activeLexofficeCandidates(
       continue;
     }
     seen.add(id);
-    active.push({ id, name: candidate.name.trim(), archived: false });
+    active.push({
+      id,
+      name: candidate.name.trim(),
+      archived: false,
+      ...(candidate.emails ? { emails: candidate.emails } : {}),
+    });
   }
   return active;
 }

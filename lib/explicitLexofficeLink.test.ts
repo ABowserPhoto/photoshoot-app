@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  emailCandidatesFor,
   explicitLexofficeCreateData,
   resolveExplicitLexofficeLink,
   runExplicitLexofficeLinks,
@@ -37,6 +38,16 @@ test("email match links, and a second email match does not create", () => {
     takenLexofficeIds: TAKEN,
   });
   assert.equal(ambiguous.action, "ambiguous");
+});
+
+test("an email search hit that does not contain the email is ignored", () => {
+  assert.deepEqual(
+    emailCandidatesFor("person@example.com", [
+      { id: "other", name: "Marvin Klingebeil", emails: ["studio@example.com"] },
+      { id: "same", name: "Netta Dicso", emails: ["Person@Example.com"] },
+    ]),
+    [{ id: "same", name: "Netta Dicso", archived: false, emails: ["Person@Example.com"] }]
+  );
 });
 
 test("a shared company title already linked does not block the person's own contact", () => {

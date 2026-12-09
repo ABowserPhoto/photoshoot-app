@@ -174,8 +174,17 @@ const UNPAID_SALES_VOUCHER_TYPES = ["invoice", "salesinvoice", "downpaymentinvoi
 interface LexofficeContactListItem {
   id?: string;
   archived?: boolean;
-  company?: { name?: string };
-  person?: { firstName?: string; lastName?: string };
+  company?: {
+    name?: string;
+    contactPersons?: Array<{ emailAddress?: string }>;
+  };
+  person?: { firstName?: string; lastName?: string; emailAddress?: string };
+  emailAddresses?: {
+    business?: string[];
+    office?: string[];
+    private?: string[];
+    other?: string[];
+  };
 }
 
 interface LexofficeContactListResponse {
@@ -474,6 +483,25 @@ function buildBillingAddress(data: {
   };
 }
 
+function lexofficeListContactEmails(item: LexofficeContactListItem): string[] {
+  const values = [
+    ...(item.emailAddresses?.business ?? []),
+    ...(item.emailAddresses?.office ?? []),
+    ...(item.emailAddresses?.private ?? []),
+    ...(item.emailAddresses?.other ?? []),
+    item.person?.emailAddress,
+    ...(item.company?.contactPersons ?? []).map((person) => person.emailAddress),
+  ];
+  const emails: string[] = [];
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) {
+      emails.push(trimmed);
+    }
+  }
+  return emails;
+}
+
 function lexofficeListContactName(item: LexofficeContactListItem): string {
   const companyName = item.company?.name?.trim() ?? "";
   if (companyName) {
@@ -535,6 +563,7 @@ export async function listLexofficeCustomerContacts(filter: {
         id,
         name: lexofficeListContactName(item),
         archived: item.archived === true,
+        emails: lexofficeListContactEmails(item),
       });
     }
 
