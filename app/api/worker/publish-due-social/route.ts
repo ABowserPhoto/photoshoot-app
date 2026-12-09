@@ -10,6 +10,7 @@ export const dynamic = "force-dynamic";
  *
  * Local processing-worker entry point that publishes due social_posts
  * (status = scheduled AND scheduled_at <= now).
+ * A post that was deleted, or is no longer queued, is skipped and is not sent to Instagram.
  *
  * Auth: x-worker-secret must match LOCAL_WORKER_SECRET.
  * (Vercel Cron continues to use GET /api/cron/publish-social + CRON_SECRET.)
@@ -34,13 +35,14 @@ export async function POST(request: Request) {
   try {
     const result = await publishDuePosts(supabase);
     console.info(
-      `[worker/publish-due-social] Done — processed=${result.processed} successful=${result.successful} failed=${result.failed}`
+      `[worker/publish-due-social] Done — processed=${result.processed} successful=${result.successful} failed=${result.failed} skipped=${result.skipped}`
     );
     return NextResponse.json({
       ok: true,
       processed: result.processed,
       successful: result.successful,
       failed: result.failed,
+      skipped: result.skipped,
       outcomes: result.outcomes,
     });
   } catch (error) {

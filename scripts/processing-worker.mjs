@@ -1807,7 +1807,7 @@ async function publishDueSocialPostsLocally() {
     const processed = Number(payload?.processed) || 0;
     if (processed > 0) {
       console.info(
-        `[worker] Social publish poll: processed=${processed} successful=${payload?.successful ?? 0} failed=${payload?.failed ?? 0}`
+        `[worker] Social publish poll: processed=${processed} successful=${payload?.successful ?? 0} failed=${payload?.failed ?? 0} skipped=${payload?.skipped ?? 0}`
       );
     }
   } catch (error) {
