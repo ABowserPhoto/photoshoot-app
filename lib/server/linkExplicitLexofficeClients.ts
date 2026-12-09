@@ -6,7 +6,11 @@ import {
   type ExplicitLexofficeKind,
   type ExplicitLexofficeResult,
 } from "@/lib/explicitLexofficeLink";
-import { createLexofficeCustomerContact, listLexofficeCustomerContacts } from "@/lib/lexoffice";
+import {
+  createLexofficeCustomerContact,
+  listLexofficeContactEmailAddresses,
+  listLexofficeCustomerContacts,
+} from "@/lib/lexoffice";
 import { storeClientLexofficeId } from "@/lib/resolveTaskClientId";
 
 const PACE_MS = 500;
@@ -168,7 +172,17 @@ export async function linkExplicitLexofficeClients(options: {
     takenLexofficeIds: taken,
     lookupEmail: async (email) => {
       await pace();
-      return listLexofficeCustomerContacts({ email });
+      const listed = await listLexofficeCustomerContacts({ email });
+      const confirmed = [];
+      for (const candidate of listed) {
+        if (candidate.emails && candidate.emails.length > 0) {
+          confirmed.push(candidate);
+          continue;
+        }
+        await pace();
+        confirmed.push({ ...candidate, emails: await listLexofficeContactEmailAddresses(candidate.id) });
+      }
+      return confirmed;
     },
     lookupName: async (name) => {
       await pace();
