@@ -174,8 +174,17 @@ const UNPAID_SALES_VOUCHER_TYPES = ["invoice", "salesinvoice", "downpaymentinvoi
 interface LexofficeContactListItem {
   id?: string;
   archived?: boolean;
-  company?: { name?: string };
-  person?: { firstName?: string; lastName?: string };
+  company?: {
+    name?: string;
+    contactPersons?: Array<{ emailAddress?: string }>;
+  };
+  person?: { firstName?: string; lastName?: string; emailAddress?: string };
+  emailAddresses?: {
+    business?: string[];
+    office?: string[];
+    private?: string[];
+    other?: string[];
+  };
 }
 
 interface LexofficeContactListResponse {
@@ -283,6 +292,42 @@ export async function listLexofficeUnpaidSalesInvoices(): Promise<LexofficeVouch
 }
 
 const lexofficeContactEmailCache = new Map<string, string | null>();
+
+export async function listLexofficeContactEmailAddresses(contactId: string): Promise<string[]> {
+  const trimmedId = contactId.trim();
+  if (!trimmedId) {
+    return [];
+  }
+  const apiKey = getLexofficeApiKey();
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts/${encodeURIComponent(trimmedId)}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    },
+  });
+  if (!response.ok) {
+    const detail = await readLexofficeError(response);
+    throw new Error(`Lexoffice contact lookup failed (${response.status} ${response.statusText}): ${detail}`);
+  }
+  const payload = (await response.json()) as LexofficeContactResponse;
+  const values = [
+    ...(payload.emailAddresses?.business ?? []),
+    ...(payload.emailAddresses?.office ?? []),
+    ...(payload.emailAddresses?.private ?? []),
+    ...(payload.emailAddresses?.other ?? []),
+    payload.person?.emailAddress,
+    ...(payload.company?.contactPersons ?? []).map((person) => person.emailAddress),
+  ];
+  const emails: string[] = [];
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) {
+      emails.push(trimmed);
+    }
+  }
+  return emails;
+}
 
 export async function getLexofficeContactEmail(contactId: string): Promise<string | null> {
   const trimmedId = contactId.trim();
@@ -474,6 +519,25 @@ function buildBillingAddress(data: {
   };
 }
 
+function lexofficeListContactEmails(item: LexofficeContactListItem): string[] {
+  const values = [
+    ...(item.emailAddresses?.business ?? []),
+    ...(item.emailAddresses?.office ?? []),
+    ...(item.emailAddresses?.private ?? []),
+    ...(item.emailAddresses?.other ?? []),
+    item.person?.emailAddress,
+    ...(item.company?.contactPersons ?? []).map((person) => person.emailAddress),
+  ];
+  const emails: string[] = [];
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) {
+      emails.push(trimmed);
+    }
+  }
+  return emails;
+}
+
 function lexofficeListContactName(item: LexofficeContactListItem): string {
   const companyName = item.company?.name?.trim() ?? "";
   if (companyName) {
@@ -535,6 +599,7 @@ export async function listLexofficeCustomerContacts(filter: {
         id,
         name: lexofficeListContactName(item),
         archived: item.archived === true,
+        emails: lexofficeListContactEmails(item),
       });
     }
 
