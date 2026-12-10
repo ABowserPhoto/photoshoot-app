@@ -103,6 +103,10 @@ export type BoardTask = {
   localOpenPath: string;
   /** Last merge/worker failure message (tasks.processing_error). */
   processingError: string | null;
+  /** Booking-level Instagram override. Empty uses the client profile handle. */
+  instagram: string;
+  /** Booking-level TikTok override. Empty uses the client profile handle. */
+  tiktok: string;
 };
 
 type BoardState = Record<ColumnKey, BoardTask[]>;
@@ -181,6 +185,8 @@ const FALLBACK_TASKS: BoardTask[] = [
     linkedItemId: null,
     localOpenPath: "",
     processingError: null,
+    instagram: "",
+    tiktok: "",
   },
   {
     id: "fallback-2",
@@ -232,6 +238,8 @@ const FALLBACK_TASKS: BoardTask[] = [
     linkedItemId: null,
     localOpenPath: "",
     processingError: null,
+    instagram: "",
+    tiktok: "",
   },
 ];
 
@@ -283,6 +291,8 @@ type DbTask = {
   linked_item_id?: string | null;
   local_open_path?: string | null;
   processing_error?: string | null;
+  instagram?: string | null;
+  tiktok?: string | null;
 };
 
 const COLUMN_LABEL_BY_KEY: Record<ColumnKey, string> = {
@@ -731,6 +741,8 @@ function mapDbTaskToBoardTask(row: Partial<DbTask>, existing?: BoardTask): Board
         : row.processing_error === null
           ? null
           : (existing?.processingError ?? null),
+    instagram: typeof row.instagram === "string" ? row.instagram : (existing?.instagram ?? ""),
+    tiktok: typeof row.tiktok === "string" ? row.tiktok : (existing?.tiktok ?? ""),
   };
 }
 
@@ -1547,7 +1559,7 @@ export default function KanbanBoard({
           message: payload.skippedInvoice
             ? "Drive folder created & draft saved (no invoice)."
             : payload.separateInvoiceEmail
-              ? "Invoice created — 2 Gmail drafts ready (gallery + invoice)."
+              ? "Invoice created — 2 Gmail drafts ready (gallery in the studio mailbox, invoice in the billing mailbox)."
               : "Invoice created & draft saved!",
           variant: "success",
         });

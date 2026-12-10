@@ -1,8 +1,11 @@
 "use client";
 
 import { useDraggable, useDroppable } from "@dnd-kit/core";
-import { AlertCircle, Trash2 } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import type { DragEvent, ReactNode } from "react";
+
+import PostEngagementOverlay from "@/app/components/PostEngagementOverlay";
+import type { PostEngagementCounts } from "@/lib/postEngagement";
 
 type FeedSlot = {
   id: string;
@@ -24,10 +27,10 @@ type SchedulerFeedSlotProps = {
   isDragging: boolean;
   draggingSlot: number | null;
   scheduledLabel: string;
-  onDelete: (index: number) => void;
   onEdit: (index: number) => void;
   onNativeDrop: (localIndex: number, event: DragEvent<HTMLDivElement>) => void;
   platformIcon: (platform: string, className?: string) => ReactNode;
+  engagement?: PostEngagementCounts | null;
 };
 
 export default function SchedulerFeedSlot({
@@ -38,10 +41,10 @@ export default function SchedulerFeedSlot({
   isDragging,
   draggingSlot,
   scheduledLabel,
-  onDelete,
   onEdit,
   onNativeDrop,
   platformIcon,
+  engagement = null,
 }: SchedulerFeedSlotProps) {
   const isEmpty = slot === null;
 
@@ -99,19 +102,6 @@ export default function SchedulerFeedSlot({
             className="pointer-events-none h-full w-full object-cover"
             draggable={false}
           />
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              onDelete(absoluteIndex);
-            }}
-            onPointerDown={(event) => event.stopPropagation()}
-            className="absolute left-2 top-2 z-10 rounded-md bg-black/70 p-1 text-zinc-200 opacity-100 transition hover:bg-red-600/90 hover:text-white md:opacity-0 md:group-hover:opacity-100"
-            title="Delete post"
-            aria-label={`Delete post in slot ${absoluteIndex + 1}`}
-          >
-            <Trash2 className="h-3.5 w-3.5" strokeWidth={2} />
-          </button>
           {slot.status === "published" ? (
             <span
               className="absolute right-2 top-2 z-10 rounded-full bg-black/70 p-1 text-pink-300"
@@ -138,7 +128,8 @@ export default function SchedulerFeedSlot({
               <AlertCircle className="h-3.5 w-3.5 text-red-500" aria-hidden />
             </span>
           ) : null}
-          <span className="absolute bottom-2 left-2 right-2 rounded bg-black/70 px-2 py-0.5 text-[10px] font-medium leading-snug text-zinc-100">
+          {slot.status === "published" ? <PostEngagementOverlay counts={engagement ?? null} /> : null}
+          <span className="pointer-events-none absolute bottom-2 left-2 right-2 z-[2] rounded bg-black/70 px-2 py-0.5 text-[10px] font-medium leading-snug text-zinc-100">
             {scheduledLabel}
           </span>
         </>

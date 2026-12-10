@@ -1,5 +1,8 @@
 import { createClient } from "@supabase/supabase-js";
 
+import { canReplaceLexwareContactPersons } from "@/lib/crmClientContacts";
+import { lexofficeApiFetch } from "@/lib/lexoffice";
+
 const LEXOFFICE_API_BASE_URL = "https://api.lexoffice.io/v1";
 
 export type ContactPerson = {
@@ -8,6 +11,11 @@ export type ContactPerson = {
   email: string;
   phone: string;
   role: string;
+  isPrimary?: boolean;
+  instagram?: string;
+  tiktok?: string;
+  userId?: string | null;
+  loginDisabled?: boolean;
 };
 
 interface LexofficeApiContactPerson {
@@ -71,7 +79,19 @@ export type LexofficeSyncResult = {
   errors: string[];
 };
 
-export type LexofficePushResult = { ok: true; lexofficeId: string } | { ok: false; error: string };
+export type LexofficePushResult =
+  | { ok: true; lexofficeId: string; contactPersonsSynced: boolean }
+  | { ok: false; error: string };
+
+/** Lexware create/update accepts at most one company contact person. */
+export function lexwareWritableContactPersons(persons: ContactPerson[]) {
+  const named = persons.filter((person) => person.name.trim() !== "");
+  const primary = named.find((person) => person.isPrimary) ?? named[0];
+  if (!primary) {
+    return [];
+  }
+  return toLexofficeContactPersons([primary]).map((person) => ({ ...person, primary: true }));
+}
 
 function getLexofficeApiKey(): string {
   const key = process.env.LEXOFFICE_API_KEY?.trim();
@@ -152,6 +172,47 @@ function extractContactPersons(contact: LexofficeApiContact): ContactPerson[] {
       role: "Primary",
     },
   ];
+}
+
+/**
+ * Lexware requires `lastName` on a contact person. A single-word name is sent
+ * as the last name. Empty names are omitted.
+ */
+export function toLexofficeContactPersons(persons: ContactPerson[]): Array<{
+  salutation: string;
+  firstName?: string;
+  lastName: string;
+  emailAddress?: string;
+  phoneNumber?: string;
+  primary: boolean;
+}> {
+  const mapped: Array<{
+    salutation: string;
+    firstName?: string;
+    lastName: string;
+    emailAddress?: string;
+    phoneNumber?: string;
+    primary: boolean;
+  }> = [];
+
+  for (const person of persons) {
+    const parts = person.name.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) {
+      continue;
+    }
+    const lastName = parts[parts.length - 1] ?? "";
+    const firstName = parts.length > 1 ? parts.slice(0, -1).join(" ") : "";
+    mapped.push({
+      salutation: "",
+      ...(firstName ? { firstName } : {}),
+      lastName,
+      ...(person.email ? { emailAddress: person.email } : {}),
+      ...(person.phone ? { phoneNumber: person.phone } : {}),
+      primary: mapped.length === 0,
+    });
+  }
+
+  return mapped;
 }
 
 function splitPersonName(name: string): { firstName: string; lastName: string } {
@@ -466,17 +527,7 @@ export async function pushClientToLexoffice(params: {
 
   const authHeader = { Authorization: `Bearer ${apiKey}`, Accept: "application/json" };
 
-  const persons = (params.contactPersons ?? []).map((cp, i) => {
-    const nameParts = cp.name.trim().split(/\s+/);
-    return {
-      salutation: "",
-      firstName: nameParts[0] ?? "",
-      lastName: nameParts.slice(1).join(" ") || "",
-      ...(cp.email ? { emailAddress: cp.email } : {}),
-      ...(cp.phone ? { phoneNumber: cp.phone } : {}),
-      primary: i === 0,
-    };
-  });
+  const persons = lexwareWritableContactPersons(params.contactPersons ?? []);
 
   const contactBody: Record<string, unknown> = {
     version: 0,
@@ -488,16 +539,29 @@ export async function pushClientToLexoffice(params: {
 
   try {
     if (params.lexofficeId) {
-      const getResp = await fetch(`${LEXOFFICE_API_BASE_URL}/contacts/${params.lexofficeId}`, {
+      const getResp = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts/${params.lexofficeId}`, {
         headers: authHeader,
       });
       if (getResp.ok) {
-        const existing = (await getResp.json()) as { version?: number };
+        const existing = (await getResp.json()) as {
+          version?: number;
+          company?: { contactPersons?: unknown[] };
+        };
+        const existingCount = Array.isArray(existing.company?.contactPersons)
+          ? existing.company.contactPersons.length
+          : 0;
+        // Lexware refuses every update once a company has more than one contact person.
+        if (!canReplaceLexwareContactPersons(existingCount)) {
+          console.warn(
+            "[lexoffice] Contact already has multiple contact persons; leaving the Lexware record unchanged."
+          );
+          return { ok: true, lexofficeId: params.lexofficeId, contactPersonsSynced: false };
+        }
         contactBody.id = params.lexofficeId;
         contactBody.version = existing.version ?? 0;
       }
 
-      const putResp = await fetch(`${LEXOFFICE_API_BASE_URL}/contacts/${params.lexofficeId}`, {
+      const putResp = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts/${params.lexofficeId}`, {
         method: "PUT",
         headers: { ...authHeader, "Content-Type": "application/json" },
         body: JSON.stringify(contactBody),
@@ -507,10 +571,10 @@ export async function pushClientToLexoffice(params: {
         const body = await putResp.text().catch(() => "");
         return { ok: false, error: `Lexoffice update failed (${putResp.status}): ${body}` };
       }
-      return { ok: true, lexofficeId: params.lexofficeId };
+      return { ok: true, lexofficeId: params.lexofficeId, contactPersonsSynced: true };
     }
 
-    const postResp = await fetch(`${LEXOFFICE_API_BASE_URL}/contacts`, {
+    const postResp = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts`, {
       method: "POST",
       headers: { ...authHeader, "Content-Type": "application/json" },
       body: JSON.stringify(contactBody),
@@ -525,7 +589,7 @@ export async function pushClientToLexoffice(params: {
     if (!data.id) {
       return { ok: false, error: "Lexoffice did not return a contact ID." };
     }
-    return { ok: true, lexofficeId: data.id };
+    return { ok: true, lexofficeId: data.id, contactPersonsSynced: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

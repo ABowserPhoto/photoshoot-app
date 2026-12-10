@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { assertModuleAccess } from "@/lib/server/assertModuleAccess";
+import { createCookieAuthServerClient } from "@/lib/server/supabaseServer";
 import { createSupabaseAdminClient } from "@/lib/supabaseAdmin";
 
 export const dynamic = "force-dynamic";
@@ -43,8 +44,16 @@ export async function POST(request: Request) {
   }
 
   const [sourceRes, targetRes] = await Promise.all([
-    supabase.from("clients").select("id, company_name").eq("id", sourceId).maybeSingle(),
-    supabase.from("clients").select("id, company_name").eq("id", targetId).maybeSingle(),
+    supabase
+      .from("clients")
+      .select("id, company_name, user_id, lexoffice_id, lexoffice_contact_id")
+      .eq("id", sourceId)
+      .maybeSingle(),
+    supabase
+      .from("clients")
+      .select("id, company_name, user_id, lexoffice_id, lexoffice_contact_id")
+      .eq("id", targetId)
+      .maybeSingle(),
   ]);
 
   if (sourceRes.error) {
@@ -65,40 +74,34 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Target client must have a company name." }, { status: 400 });
   }
 
-  const { error: tasksError } = await supabase
-    .from("tasks")
-    .update({
-      client_id: targetId,
-      company_name: resolvedTargetCompanyName,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("client_id", sourceId);
+  const cookieClient = await createCookieAuthServerClient();
+  const staffUser = cookieClient ? (await cookieClient.auth.getUser()).data.user : null;
 
-  if (tasksError) {
-    return NextResponse.json({ error: tasksError.message }, { status: 400 });
-  }
-
-  const sourceCompanyName = sourceRes.data.company_name?.trim() ?? "";
-  if (sourceCompanyName) {
-    const { error: legacyTasksError } = await supabase
-      .from("tasks")
-      .update({
-        client_id: targetId,
-        company_name: resolvedTargetCompanyName,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("company_name", sourceCompanyName)
-      .is("client_id", null);
-
-    if (legacyTasksError) {
-      return NextResponse.json({ error: legacyTasksError.message }, { status: 400 });
+  const { data, error } = await supabase.rpc("merge_crm_clients", {
+    p_source_id: sourceId,
+    p_target_id: targetId,
+    p_staff_user_id: staffUser?.id ?? null,
+  });
+  if (error) {
+    const message = error.message || "Merge failed.";
+    if (/merge_crm_clients|schema cache|Could not find the function/i.test(message)) {
+      return NextResponse.json(
+        { error: "Client merge is not available until the database migration is applied." },
+        { status: 503 }
+      );
     }
+    const status = /every contact already has one/i.test(message)
+      ? 409
+      : /not found/i.test(message)
+        ? 404
+        : 400;
+    return NextResponse.json({ error: message }, { status });
   }
 
-  const { error: deleteError } = await supabase.from("clients").delete().eq("id", sourceId);
-  if (deleteError) {
-    return NextResponse.json({ error: deleteError.message }, { status: 400 });
-  }
+  const discardedLexofficeId =
+    data && typeof data === "object" && typeof (data as { discardedLexofficeId?: unknown }).discardedLexofficeId === "string"
+      ? (data as { discardedLexofficeId: string }).discardedLexofficeId
+      : null;
 
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, discardedLexofficeId });
 }
