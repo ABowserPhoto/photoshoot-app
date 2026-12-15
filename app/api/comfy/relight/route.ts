@@ -6,11 +6,12 @@ import { NextResponse } from "next/server";
 import { readComfyUploadFilename } from "@/lib/comfy/comfyImageName";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
+const COMFY_BASE_URL = resolveComfyBaseUrl();
 const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
 const COMFY_INPUT_DIR = process.env.COMFYUI_INPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "input");
 

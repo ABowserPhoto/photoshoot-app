@@ -2,7 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
 
+import { deleteEditPreview, readEditPreview } from "@/lib/comfy/editPreviewStore";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
+import { saveEditedSibling } from "@/lib/comfy/saveEditedSibling";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -96,13 +99,37 @@ function deriveGeneratedFilename(previewPath: string): string {
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const body = (await request.json()) as {
       originalFilename?: string;
       previewUrl?: string;
+      previewId?: string;
       taskId?: string;
       task_id?: string;
     };
+    const previewId = typeof body.previewId === "string" ? body.previewId.trim() : "";
+    if (previewId) {
+      const preview = await readEditPreview(previewId);
+      if (!preview) {
+        return NextResponse.json(
+          { error: "That preview is no longer available. Generate it again. The original photo was not changed." },
+          { status: 404 }
+        );
+      }
+      const saved = await saveEditedSibling(preview.bytes, preview.meta);
+      await deleteEditPreview(previewId);
+      return NextResponse.json({
+        success: true,
+        newFilename: saved.newFilename,
+        newPhotoUrl: saved.newPhotoUrl,
+        location: saved.location,
+      });
+    }
     const originalFilename = typeof body.originalFilename === "string" ? body.originalFilename.trim() : "";
     const previewUrl = typeof body.previewUrl === "string" ? body.previewUrl.trim() : "";
     const taskId =

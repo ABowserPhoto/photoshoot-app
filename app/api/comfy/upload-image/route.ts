@@ -1,12 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
+
 import { NextResponse } from "next/server";
+
+import { ComfyClientError, uploadBufferToComfy, usableLocalComfyInputDir } from "@/lib/comfy/comfyClient";
+import { explainMissingConfig } from "@/lib/comfy/comfyErrors";
+import { comfyUrlIsConfigured, comfyUrlIsLoopback, resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
-const COMFY_INPUT_DIR = process.env.COMFYUI_INPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "input");
 
 function sanitizeUploadName(rawName: string, mimeType: string): string {
   const normalized = rawName.trim().replace(/\\/g, "/");
@@ -27,7 +30,25 @@ function sanitizeUploadName(rawName: string, mimeType: string): string {
   return `${stem}.${ext}`;
 }
 
+function writeLocalInput(bytes: Buffer, uploadName: string): string | null {
+  const inputDir = usableLocalComfyInputDir();
+  if (!inputDir) {
+    return null;
+  }
+  const destination = path.join(inputDir, uploadName);
+  if (!destination.toLowerCase().startsWith(inputDir.toLowerCase() + path.sep)) {
+    return null;
+  }
+  fs.writeFileSync(destination, bytes);
+  return uploadName;
+}
+
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const incoming = await request.formData();
     const image = incoming.get("image");
@@ -44,27 +65,37 @@ export async function POST(request: Request) {
     const mimeType = image.type || "application/octet-stream";
     const rawName = image instanceof File && image.name.trim() ? image.name : "upload_image.png";
     const uploadName = sanitizeUploadName(rawName, mimeType);
+    const baseUrl = resolveComfyBaseUrl();
 
-    // Write directly into ComfyUI's input folder. Forwarding multipart through
-    // undici/Node fetch to ComfyUI's /upload/image has been returning bare HTTP 400
-    // with an empty body even when the filename and byte length look valid.
-    const inputDir = path.resolve(COMFY_INPUT_DIR);
-    fs.mkdirSync(inputDir, { recursive: true });
-    const destination = path.join(inputDir, uploadName);
-    if (!destination.toLowerCase().startsWith(inputDir.toLowerCase() + path.sep)) {
-      return NextResponse.json({ error: "Invalid upload filename." }, { status: 400 });
+    if (comfyUrlIsConfigured() && !comfyUrlIsLoopback(baseUrl)) {
+      const name = await uploadBufferToComfy(bytes, uploadName);
+      return NextResponse.json({ name });
     }
-    fs.writeFileSync(destination, bytes);
 
-    console.info("[comfy/upload-image] wrote", {
-      uploadName,
-      byteLength: bytes.length,
-      mimeType,
-      destination,
-    });
+    if (comfyUrlIsLoopback(baseUrl)) {
+      const localName = writeLocalInput(bytes, uploadName);
+      if (localName) {
+        return NextResponse.json({ name: localName });
+      }
+      if (comfyUrlIsConfigured() || baseUrl) {
+        try {
+          const name = await uploadBufferToComfy(bytes, uploadName);
+          return NextResponse.json({ name });
+        } catch (error) {
+          if (error instanceof ComfyClientError) {
+            return NextResponse.json({ error: error.failure.message }, { status: error.failure.httpStatus });
+          }
+          throw error;
+        }
+      }
+    }
 
-    return NextResponse.json({ name: uploadName });
+    const missing = explainMissingConfig();
+    return NextResponse.json({ error: missing.message }, { status: missing.httpStatus });
   } catch (error) {
+    if (error instanceof ComfyClientError) {
+      return NextResponse.json({ error: error.failure.message }, { status: error.failure.httpStatus });
+    }
     const message = error instanceof Error ? error.message : "Failed to upload the image to ComfyUI.";
     console.error("[comfy/upload-image]", message);
     return NextResponse.json({ error: message }, { status: 502 });

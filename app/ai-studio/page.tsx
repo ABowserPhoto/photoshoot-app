@@ -2,9 +2,10 @@
 
 import { Power } from "lucide-react";
 import Image from "next/image";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import MaskingCanvas, { type MaskingCanvasHandle } from "@/components/MaskingCanvas";
+import { ObjectRemovalSession } from "@/components/objectRemoval/ObjectRemovalSession";
 import RadianceHDRPanel, {
   DEFAULT_RADIANCE_HDR_SETTINGS,
   type RadianceHdrSettings,
@@ -70,9 +71,6 @@ const DEFAULT_IMAGE2VIDEO_WIDTH = 512;
 const DEFAULT_IMAGE2VIDEO_HEIGHT = 512;
 const DEFAULT_VIDEO_LENGTH = 33;
 const DEFAULT_BATCH_SIZE = 1;
-
-const DRAW_MASK_BRUSH_COLOR = "rgba(255, 0, 0, 0.5)";
-const DRAW_MASK_BRUSH_SIZE = 40;
 
 function isRenderableImageSource(value: string | null | undefined): value is string {
   const trimmed = value?.trim() ?? "";
@@ -150,68 +148,6 @@ async function uploadSourceImageToComfy(imageUrl: string, filename: string): Pro
   }
 
   return uploadBlobToComfy(blob, filename);
-}
-
-function exportDrawMaskBase64(
-  drawCanvas: HTMLCanvasElement,
-  naturalWidth: number,
-  naturalHeight: number
-): string {
-  const exportCanvas = document.createElement("canvas");
-  exportCanvas.width = naturalWidth > 0 ? naturalWidth : drawCanvas.width;
-  exportCanvas.height = naturalHeight > 0 ? naturalHeight : drawCanvas.height;
-
-  const exportCtx = exportCanvas.getContext("2d");
-  const sourceCtx = drawCanvas.getContext("2d");
-  if (!exportCtx || !sourceCtx) {
-    return "";
-  }
-
-  exportCtx.fillStyle = "#000000";
-  exportCtx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
-
-  const sourceData = sourceCtx.getImageData(0, 0, drawCanvas.width, drawCanvas.height);
-  const exportData = exportCtx.createImageData(exportCanvas.width, exportCanvas.height);
-  const scaleX = exportCanvas.width / drawCanvas.width;
-  const scaleY = exportCanvas.height / drawCanvas.height;
-
-  for (let y = 0; y < exportCanvas.height; y += 1) {
-    for (let x = 0; x < exportCanvas.width; x += 1) {
-      const sourceX = Math.min(drawCanvas.width - 1, Math.floor(x / scaleX));
-      const sourceY = Math.min(drawCanvas.height - 1, Math.floor(y / scaleY));
-      const sourceIndex = (sourceY * drawCanvas.width + sourceX) * 4;
-      const exportIndex = (y * exportCanvas.width + x) * 4;
-      const painted = sourceData.data[sourceIndex + 3]! > 16;
-      const value = painted ? 255 : 0;
-      exportData.data[exportIndex] = value;
-      exportData.data[exportIndex + 1] = value;
-      exportData.data[exportIndex + 2] = value;
-      exportData.data[exportIndex + 3] = 255;
-    }
-  }
-
-  exportCtx.putImageData(exportData, 0, 0);
-  return exportCanvas.toDataURL("image/png");
-}
-
-async function exportDrawMaskBlob(
-  drawCanvas: HTMLCanvasElement,
-  naturalWidth: number,
-  naturalHeight: number
-): Promise<Blob> {
-  const dataUrl = exportDrawMaskBase64(drawCanvas, naturalWidth, naturalHeight);
-  if (!dataUrl) {
-    throw new Error("Mask export failed. Draw a mask over the object you want to remove.");
-  }
-  const response = await fetch(dataUrl);
-  if (!response.ok) {
-    throw new Error("Mask export failed. Draw a mask over the object you want to remove.");
-  }
-  const blob = await response.blob();
-  if (!blob.size) {
-    throw new Error("Mask export failed. Draw a mask over the object you want to remove.");
-  }
-  return blob;
 }
 
 const TOOL_PRESETS: Record<ToolKey, string[]> = {
@@ -304,6 +240,13 @@ function AiStudioPageContent() {
     "";
   const taskIdForRequest = taskId.trim();
   const filename = searchParams.get("filename") ?? "";
+  const storagePathParam = (searchParams.get("storagePath") ?? "").trim();
+  const localFolderNameParam = (
+    searchParams.get("localFolderName") ??
+    searchParams.get("local_folder_name") ??
+    ""
+  ).trim();
+  const requestedTool = searchParams.get("tool");
   const isStandaloneMode = !photoUrl;
 
   const [uploadedPhotoUrl, setUploadedPhotoUrl] = useState("");
@@ -319,23 +262,24 @@ function AiStudioPageContent() {
   const [genBatchSize, setGenBatchSize] = useState(DEFAULT_BATCH_SIZE);
   const [referenceImages, setReferenceImages] = useState<File[]>([]);
   const [isComparing, setIsComparing] = useState(false);
-  const [activeTool, setActiveTool] = useState<ToolKey>(isStandaloneMode ? "text-to-photo" : "material-replacement");
+  const [activeTool, setActiveTool] = useState<ToolKey>(
+    requestedTool === "object-removal"
+      ? "object-removal"
+      : isStandaloneMode
+        ? "text-to-photo"
+        : "material-replacement"
+  );
   const [isGenerating, setIsGenerating] = useState(false);
-  const [isRemovingObject, setIsRemovingObject] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [generationMessage, setGenerationMessage] = useState<string | null>(null);
   const [generationError, setGenerationError] = useState<string | null>(null);
   const [objectSwapHasSelection, setObjectSwapHasSelection] = useState(false);
-  const [hasDrawnMask, setHasDrawnMask] = useState(false);
   const [maskCanvasViewport, setMaskCanvasViewport] = useState({ width: 0, height: 0 });
   const [sourceImageNaturalSize, setSourceImageNaturalSize] = useState({ width: 0, height: 0 });
   const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewerContainerRef = useRef<HTMLDivElement | null>(null);
   const maskingCanvasRef = useRef<MaskingCanvasHandle | null>(null);
-  const drawMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const isDrawingMaskRef = useRef(false);
-  const lastDrawPointRef = useRef<{ x: number; y: number } | null>(null);
   const [promptByTool, setPromptByTool] = useState<Record<ToolKey, string>>({
     ...EMPTY_PROMPTS,
   });
@@ -448,9 +392,7 @@ function AiStudioPageContent() {
   const isObjectRemovalTool = activeTool === "object-removal";
   const isRadianceHdrTool = activeTool === "radiance-hdr";
   const shouldShowMaskingCanvas =
-    isObjectSwapTool && Boolean(effectivePhotoUrl) && !showingPreview && !isGenerating && !isRemovingObject;
-  const shouldShowDrawMaskCanvas =
-    isObjectRemovalTool && Boolean(effectivePhotoUrl) && !showingPreview && !isGenerating && !isRemovingObject;
+    isObjectSwapTool && Boolean(effectivePhotoUrl) && !showingPreview && !isGenerating;
   const canGenerateObjectSwap = !isObjectSwapTool || objectSwapHasSelection;
   const promptPlaceholder =
     isTextToPhotoTool || isTextToVideoTool
@@ -544,11 +486,6 @@ function AiStudioPageContent() {
     if (tool !== "object-swap") {
       setObjectSwapHasSelection(false);
     }
-    if (tool !== "object-removal") {
-      setHasDrawnMask(false);
-      isDrawingMaskRef.current = false;
-      lastDrawPointRef.current = null;
-    }
     setActiveTool(tool);
     if (tool === "text-to-photo") {
       setGenWidth(DEFAULT_TEXT2IMAGE_WIDTH);
@@ -567,192 +504,6 @@ function AiStudioPageContent() {
       setRadianceHdrSettings(DEFAULT_RADIANCE_HDR_SETTINGS);
     }
   };
-
-  const getDrawMaskPoint = useCallback((event: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = drawMaskCanvasRef.current;
-    if (!canvas) {
-      return null;
-    }
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    return {
-      x: (event.clientX - rect.left) * scaleX,
-      y: (event.clientY - rect.top) * scaleY,
-    };
-  }, []);
-
-  const paintDrawMaskStroke = useCallback((from: { x: number; y: number }, to: { x: number; y: number }) => {
-    const canvas = drawMaskCanvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx) {
-      return;
-    }
-    ctx.strokeStyle = DRAW_MASK_BRUSH_COLOR;
-    ctx.lineWidth = DRAW_MASK_BRUSH_SIZE;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.beginPath();
-    ctx.moveTo(from.x, from.y);
-    ctx.lineTo(to.x, to.y);
-    ctx.stroke();
-  }, []);
-
-  const handleDrawMaskMouseDown = useCallback(
-    (event: React.MouseEvent<HTMLCanvasElement>) => {
-      const point = getDrawMaskPoint(event);
-      if (!point) {
-        return;
-      }
-      isDrawingMaskRef.current = true;
-      lastDrawPointRef.current = point;
-      paintDrawMaskStroke(point, point);
-      setHasDrawnMask(true);
-    },
-    [getDrawMaskPoint, paintDrawMaskStroke]
-  );
-
-  const handleDrawMaskMouseMove = useCallback(
-    (event: React.MouseEvent<HTMLCanvasElement>) => {
-      if (!isDrawingMaskRef.current) {
-        return;
-      }
-      const point = getDrawMaskPoint(event);
-      const lastPoint = lastDrawPointRef.current;
-      if (!point || !lastPoint) {
-        return;
-      }
-      paintDrawMaskStroke(lastPoint, point);
-      lastDrawPointRef.current = point;
-      setHasDrawnMask(true);
-    },
-    [getDrawMaskPoint, paintDrawMaskStroke]
-  );
-
-  const stopDrawMask = useCallback(() => {
-    isDrawingMaskRef.current = false;
-    lastDrawPointRef.current = null;
-  }, []);
-
-  const handleClearDrawMask = useCallback(() => {
-    const canvas = drawMaskCanvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx) {
-      return;
-    }
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    setHasDrawnMask(false);
-    isDrawingMaskRef.current = false;
-    lastDrawPointRef.current = null;
-  }, []);
-
-  const handleRemoveObject = useCallback(async () => {
-    if (!isRenderableImageSource(originalImage)) {
-      setGenerationError("Load an original image before removing an object.");
-      setGenerationMessage(null);
-      return;
-    }
-
-    const promptText = promptByTool["object-removal"].trim();
-    let maskBlob: Blob | null = null;
-    if (hasDrawnMask) {
-      const canvas = drawMaskCanvasRef.current;
-      if (!canvas) {
-        setGenerationError("Draw a mask over the object you want to remove.");
-        setGenerationMessage(null);
-        return;
-      }
-      try {
-        maskBlob = await exportDrawMaskBlob(
-          canvas,
-          sourceImageNaturalSize.width,
-          sourceImageNaturalSize.height
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Mask export failed.";
-        setGenerationError(message);
-        setGenerationMessage(null);
-        return;
-      }
-    } else if (!promptText) {
-      setGenerationError("Draw a mask or enter a prompt describing what to remove.");
-      setGenerationMessage(null);
-      return;
-    }
-
-    setIsRemovingObject(true);
-    setIsGenerating(true);
-    setGenerationError(null);
-    setGenerationMessage(maskBlob ? "Removing the masked object..." : "Removing objects from the prompt...");
-    setPreviewImage(null);
-    setPreviewMediaType("image");
-    setIsComparing(false);
-
-    try {
-      const comfyImageName = await uploadSourceImageToComfy(originalImage, "upload_image.png");
-      const comfyMaskName = maskBlob ? await uploadBlobToComfy(maskBlob, "upload_mask.png") : "";
-      const response = await fetch("/api/ai-inpaint", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          comfyImageName,
-          comfyMaskName,
-          prompt: promptText,
-          filename: effectiveFilename.trim(),
-          taskId: taskIdForRequest,
-        }),
-      });
-
-      const payload = (await response.json().catch(() => null)) as
-        | { imageUrl?: string; error?: string }
-        | null;
-
-      if (!response.ok) {
-        throw new Error(payload?.error ?? `Object removal failed (${response.status}).`);
-      }
-
-      const imageUrl = payload?.imageUrl?.trim() ?? "";
-      if (!imageUrl) {
-        throw new Error("Object removal completed but no image URL was returned.");
-      }
-
-      setPreviewImage(imageUrl);
-      setPreviewMediaType("image");
-      setGenerationMessage("Object removed successfully.");
-      if (maskBlob) {
-        handleClearDrawMask();
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Object removal failed.";
-      setGenerationError(message);
-      setGenerationMessage(null);
-    } finally {
-      setIsRemovingObject(false);
-      setIsGenerating(false);
-    }
-  }, [
-    effectiveFilename,
-    handleClearDrawMask,
-    hasDrawnMask,
-    originalImage,
-    promptByTool,
-    sourceImageNaturalSize.height,
-    sourceImageNaturalSize.width,
-    taskIdForRequest,
-  ]);
-
-  useEffect(() => {
-    if (!shouldShowDrawMaskCanvas) {
-      return;
-    }
-    handleClearDrawMask();
-  }, [
-    effectivePhotoUrl,
-    handleClearDrawMask,
-    maskingCanvasSize.height,
-    maskingCanvasSize.width,
-    shouldShowDrawMaskCanvas,
-  ]);
 
   const handleUploadImage = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -799,11 +550,6 @@ function AiStudioPageContent() {
   };
 
   const handleGeneratePreview = async () => {
-    if (activeTool === "object-removal") {
-      await handleRemoveObject();
-      return;
-    }
-
     if (
       activeTool !== "material-replacement" &&
       activeTool !== "relight" &&
@@ -1204,6 +950,15 @@ function AiStudioPageContent() {
           </button>
         </header>
 
+        <ObjectRemovalSession
+          enabled={isObjectRemovalTool}
+          imageUrl={effectivePhotoUrl}
+          filename={effectiveFilename}
+          taskId={taskIdForRequest}
+          localFolderName={localFolderNameParam}
+          storagePath={storagePathParam}
+        >
+          {(removal) => (
         <section className="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(280px,1fr)]">
           <div className="rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
@@ -1214,7 +969,9 @@ function AiStudioPageContent() {
               ref={viewerContainerRef}
               className="relative flex min-h-[68vh] items-center justify-center rounded-xl border border-zinc-200 bg-zinc-100 p-3 dark:border-zinc-800 dark:bg-zinc-950"
             >
-              {shouldShowMaskingCanvas ? (
+              {isObjectRemovalTool ? (
+                removal.canvas
+              ) : shouldShowMaskingCanvas ? (
                 <MaskingCanvas
                   ref={maskingCanvasRef}
                   imageUrl={effectivePhotoUrl}
@@ -1222,33 +979,6 @@ function AiStudioPageContent() {
                   height={maskingCanvasSize.height}
                   onSelectionChange={setObjectSwapHasSelection}
                 />
-              ) : shouldShowDrawMaskCanvas ? (
-                <div
-                  className="relative"
-                  style={{
-                    width: maskingCanvasSize.width,
-                    height: maskingCanvasSize.height,
-                  }}
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={effectivePhotoUrl}
-                    alt={effectiveFilename || "Selected photo"}
-                    className="h-full w-full rounded-lg object-contain shadow-lg shadow-black/20"
-                    draggable={false}
-                  />
-                  <canvas
-                    ref={drawMaskCanvasRef}
-                    width={maskingCanvasSize.width}
-                    height={maskingCanvasSize.height}
-                    className="absolute inset-0 cursor-crosshair touch-none rounded-lg"
-                    aria-label="Draw object removal mask"
-                    onMouseDown={handleDrawMaskMouseDown}
-                    onMouseMove={handleDrawMaskMouseMove}
-                    onMouseUp={stopDrawMask}
-                    onMouseLeave={stopDrawMask}
-                  />
-                </div>
               ) : canvasImageSrc ? (
                 showPreviewVideo ? (
                   // eslint-disable-next-line jsx-a11y/media-has-caption
@@ -1477,6 +1207,9 @@ function AiStudioPageContent() {
               ))}
             </div>
 
+            {isObjectRemovalTool ? (
+              removal.controls
+            ) : (
             <div className="mt-4 rounded-xl border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
               <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
                 {activeToolLabel}
@@ -1585,25 +1318,6 @@ function AiStudioPageContent() {
                   </div>
                 </div>
               ) : null}
-              {isObjectRemovalTool ? (
-                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={handleClearDrawMask}
-                    className="inline-flex h-10 items-center justify-center rounded-lg border border-zinc-300 bg-white px-4 text-sm font-semibold text-zinc-700 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    Clear Mask
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!hasDrawnMask || isRemovingObject}
-                    onClick={() => void handleRemoveObject()}
-                    className="inline-flex h-10 items-center justify-center rounded-lg bg-red-600 px-4 text-sm font-semibold text-white transition hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-red-500 dark:hover:bg-red-400"
-                  >
-                    {isRemovingObject ? "Removing Object..." : "Remove Object"}
-                  </button>
-                </div>
-              ) : null}
               <button
                 type="button"
                 disabled={
@@ -1623,9 +1337,7 @@ function AiStudioPageContent() {
                     : "Generates a temporary Wan 2.1 video preview. Video jobs may take 5–10 minutes."
                   : isRadianceHdrTool
                     ? "Applies Radiance HDR as a temporary preview. Save Final Copy keeps it."
-                    : isObjectRemovalTool
-                      ? "Draw a mask for manual removal, or enter a prompt such as \"remove the cars\" for automatic masking."
-                      : "Generates a temporary preview on the canvas. Save Final Copy writes the final file."}
+                    : "Generates a temporary preview on the canvas. Save Final Copy writes the final file."}
               </p>
               {generationMessage ? (
                 <p className="mt-2 text-xs text-emerald-600 dark:text-emerald-400">{generationMessage}</p>
@@ -1634,8 +1346,11 @@ function AiStudioPageContent() {
                 <p className="mt-2 text-xs text-red-600 dark:text-red-400">{generationError}</p>
               ) : null}
             </div>
+            )}
           </aside>
         </section>
+          )}
+        </ObjectRemovalSession>
       </div>
     </main>
   );

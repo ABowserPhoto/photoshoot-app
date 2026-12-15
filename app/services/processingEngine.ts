@@ -5,6 +5,7 @@ import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { PHOTOS_ROOT } from "@/lib/photosPaths";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
 import {
   assertCliExecutableExists,
@@ -25,7 +26,7 @@ const COMFY_TRIGGER_TOKENS = (process.env.COMFYUI_TRIGGER_TOKENS ?? "_sqi")
   .split(",")
   .map((token) => token.trim().toLowerCase())
   .filter(Boolean);
-const COMFY_PROMPT_URL = "http://127.0.0.1:8188/prompt";
+const COMFY_PROMPT_URL = `${resolveComfyBaseUrl()}/prompt`;
 
 const IMAGE_EXT = new Set([
   ".jpg",
