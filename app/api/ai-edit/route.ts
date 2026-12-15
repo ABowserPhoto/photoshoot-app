@@ -7,6 +7,7 @@ import sharp from "sharp";
 
 import { PHOTOS_ROOT } from "@/lib/photosPaths";
 import { sanitizeStoragePath } from "@/lib/sanitizeStoragePath.mjs";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
 
 export const runtime = "nodejs";
@@ -291,7 +292,7 @@ export async function POST(request: Request) {
     }
 
     const clientId = randomUUID();
-    const promptUrl = "http://127.0.0.1:8188/prompt";
+    const promptUrl = `${resolveComfyBaseUrl()}/prompt`;
 
     let comfyQueued = false;
     let promptId: string | undefined;
@@ -356,7 +357,7 @@ export async function POST(request: Request) {
           error:
             err instanceof Error
               ? err.message
-              : "Could not reach ComfyUI. Check COMFYUI_BASE_URL and that the server is running.",
+              : "Could not reach ComfyUI. Start it, and set COMFYUI_URL (or COMFYUI_BASE_URL) to an address this app can reach.",
           comfyQueued: false,
         },
         { status: 502 }

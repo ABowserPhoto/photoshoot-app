@@ -3,11 +3,12 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
+const COMFY_BASE_URL = resolveComfyBaseUrl();
 
 type WorkflowNode = {
   inputs?: Record<string, unknown>;
