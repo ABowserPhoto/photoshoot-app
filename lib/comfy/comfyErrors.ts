@@ -23,10 +23,10 @@ const TIMEOUT_MESSAGE =
   "ComfyUI did not finish this edit within 4 minutes. The original photo was not changed. Check that ComfyUI is still running, then try again.";
 
 const SETUP_MODELS =
-  "Install Realistic_Vision_V5.1-inpainting.safetensors in ComfyUI's models/checkpoints folder. Text removal also needs sam_vit_b_01ec64.pth (SAM) and GroundingDINO_SwinT_OGC (694MB). Restart ComfyUI after adding them.";
+  "Object removal needs big-lama.pt in models/inpaint for Fast, or flux1-fill-dev.safetensors, clip_l.safetensors, t5xxl_fp16.safetensors, and ae.safetensors for High Quality. Text removal also needs sam_vit_b_01ec64.pth (SAM) and GroundingDINO_SwinT_OGC (694MB). Lightbox quick-remove still needs Realistic_Vision_V5.1-inpainting.safetensors in models/checkpoints. Restart ComfyUI after adding them.";
 
 const SETUP_NODES =
-  'Text removal needs the GroundingDINO and SAM custom nodes. Install ComfyUI-Impact-Pack (it provides SAMLoader) and a Segment Anything pack that provides "GroundingDinoSAMSegment (segment anything)" and "GroundingDinoModelLoader (segment anything)", then restart ComfyUI. Painting a mask uses the standard inpaint nodes and does not need those segmenters.';
+  'Object removal needs ComfyUI-Inpaint-CropAndStitch (InpaintCropImproved and InpaintStitchImproved). Fast mode also needs comfyui-inpaint-nodes (INPAINT_LoadInpaintModel and INPAINT_InpaintWithModel). Text removal needs ComfyUI-Impact-Pack (it provides SAMLoader) and a Segment Anything pack that provides "GroundingDinoSAMSegment (segment anything)" and "GroundingDinoModelLoader (segment anything)", then restart ComfyUI. Painting a mask does not need the segmenters.';
 
 type NodeErrorRecord = {
   classType: string;
@@ -143,7 +143,9 @@ function looksLikeMissingNode(classType: string, text: string): boolean {
   }
   return /not found|unknown node|custom node|does not exist|failed to import|missing node/i.test(text) ||
     (/exception_during_validation|prompt_outputs_failed_validation/i.test(text) &&
-      /segment anything|groundingdino|samloader/i.test(`${classType} ${text}`));
+      /segment anything|groundingdino|samloader|inpaintcrop|inpaintstitch|inpaint_load|inpaint_inpaint/i.test(
+        `${classType} ${text}`
+      ));
 }
 
 export function explainMissingConfig(): ComfyFailure {
