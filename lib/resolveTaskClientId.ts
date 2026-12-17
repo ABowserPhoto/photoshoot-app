@@ -1,7 +1,13 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { normalizeCompanyKey } from "@/lib/crmClientLtv";
+import { findLexofficeContactByEmail } from "@/lib/lexoffice";
 import { ensureCrmContactWithEmails } from "@/lib/server/ensureCrmContactWithEmails";
+import {
+  pushClientToLexoffice,
+  type ContactPerson,
+  type LexofficePushResult,
+} from "@/lib/server/lexofficeContacts";
 import { createSupabaseAdminClient } from "@/lib/supabaseAdmin";
 
 export type TaskClientLinkInput = {
@@ -22,6 +28,24 @@ export type TaskClientLinkInput = {
 type ClientLookupRow = {
   id: string;
   company_name: string | null;
+  lexoffice_id?: string | null;
+  lexoffice_contact_id?: string | null;
+  is_approved?: boolean | null;
+};
+
+const CLIENT_LOOKUP_COLUMNS =
+  "id, company_name, lexoffice_id, lexoffice_contact_id, is_approved";
+
+export type TaskClientLexofficeDeps = {
+  findContactIdByEmail?: (email: string) => Promise<string | null>;
+  pushClient?: (params: {
+    lexofficeId?: string | null;
+    companyName: string;
+    email?: string | null;
+    phone?: string | null;
+    billingAddress?: string | null;
+    contactPersons?: ContactPerson[];
+  }) => Promise<LexofficePushResult>;
 };
 
 function trimString(value: unknown): string {
@@ -89,6 +113,134 @@ function isLexofficeIdUniqueViolation(message: string | undefined): boolean {
   return /clients_lexoffice_id_key|duplicate key.*lexoffice_id|unique.*lexoffice_id/i.test(text);
 }
 
+function rowLexofficeId(row: ClientLookupRow | null | undefined): string | null {
+  if (!row) {
+    return null;
+  }
+  return sanitizeLexofficeId(row.lexoffice_id) || sanitizeLexofficeId(row.lexoffice_contact_id);
+}
+
+function contactPersonsFromTask(input: TaskClientLinkInput): ContactPerson[] {
+  const name = composeContactName(input);
+  if (!name) {
+    return [];
+  }
+  return [
+    {
+      id: "0",
+      name,
+      email: trimString(input.email),
+      phone: trimString(input.phone),
+      role: "Primary",
+    },
+  ];
+}
+
+export async function storeClientLexofficeId(
+  supabase: SupabaseClient,
+  clientId: string,
+  lexofficeId: string
+): Promise<boolean> {
+  // The clients view deletes pricing_tier when an update leaves it null.
+  // Carry the current tier forward so linking a Lexware id cannot clear it.
+  const { data: current } = await supabase
+    .from("clients")
+    .select("pricing_tier")
+    .eq("id", clientId)
+    .maybeSingle();
+  const pricingTier =
+    current && typeof (current as { pricing_tier?: unknown }).pricing_tier === "string"
+      ? (current as { pricing_tier: string }).pricing_tier
+      : null;
+
+  const { error } = await supabase
+    .from("clients")
+    .update({
+      lexoffice_id: lexofficeId,
+      lexoffice_contact_id: lexofficeId,
+      ...(pricingTier ? { pricing_tier: pricingTier } : {}),
+    })
+    .eq("id", clientId);
+  if (!error) {
+    return true;
+  }
+  if (isLexofficeIdUniqueViolation(error.message)) {
+    console.warn(
+      "[tasks] Lexoffice contact is already linked to another client; leaving this client unlinked."
+    );
+    return false;
+  }
+  console.warn("[tasks] Could not store Lexoffice contact id:", error.message);
+  return false;
+}
+
+/**
+ * Approved clients created or reused by a booking get a Lexware customer contact.
+ * Pending portal signups stay local until staff approval. A failed Lexware call
+ * does not fail the booking; the next save tries again while the id is missing.
+ */
+async function linkApprovedClientToLexoffice(
+  supabase: SupabaseClient,
+  clientId: string,
+  companyName: string,
+  input: TaskClientLinkInput,
+  deps?: TaskClientLexofficeDeps
+): Promise<void> {
+  const findContactIdByEmail = deps?.findContactIdByEmail ?? findLexofficeContactByEmail;
+  const pushClient = deps?.pushClient ?? pushClientToLexoffice;
+  const email = trimString(input.email);
+
+  if (email.length >= 3) {
+    try {
+      const existingId = sanitizeLexofficeId(await findContactIdByEmail(email));
+      if (existingId) {
+        await storeClientLexofficeId(supabase, clientId, existingId);
+        return;
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn("[tasks] Lexoffice contact lookup failed:", message);
+    }
+  }
+
+  let result: LexofficePushResult;
+  try {
+    result = await pushClient({
+      companyName,
+      email: email || null,
+      phone: trimString(input.phone) || null,
+      billingAddress: composeBillingAddress(input),
+      contactPersons: contactPersonsFromTask(input),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn("[tasks] Lexoffice contact create failed:", message);
+    return;
+  }
+
+  if (!result.ok) {
+    console.warn("[tasks] Lexoffice contact create failed:", result.error);
+    return;
+  }
+
+  await storeClientLexofficeId(supabase, clientId, result.lexofficeId);
+}
+
+async function readStoredLexofficeId(
+  supabase: SupabaseClient,
+  clientId: string
+): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("clients")
+    .select("lexoffice_id, lexoffice_contact_id")
+    .eq("id", clientId)
+    .maybeSingle();
+  if (error || !data) {
+    return null;
+  }
+  return rowLexofficeId(data as ClientLookupRow);
+}
+
 async function findClientByLexofficeId(
   supabase: SupabaseClient,
   lexofficeId: string
@@ -100,7 +252,7 @@ async function findClientByLexofficeId(
 
   const { data, error } = await supabase
     .from("clients")
-    .select("id, company_name")
+    .select(CLIENT_LOOKUP_COLUMNS)
     .eq("lexoffice_id", id)
     .maybeSingle();
 
@@ -109,7 +261,7 @@ async function findClientByLexofficeId(
     if (/lexoffice_id|column|schema|Could not find/i.test(error.message)) {
       const retry = await supabase
         .from("clients")
-        .select("id, company_name")
+        .select("id, company_name, lexoffice_contact_id, is_approved")
         .eq("lexoffice_contact_id", id)
         .maybeSingle();
       if (retry.error) {
@@ -132,7 +284,7 @@ async function findClientByCompanyName(
     return null;
   }
 
-  const { data, error } = await supabase.from("clients").select("id, company_name");
+  const { data, error } = await supabase.from("clients").select(CLIENT_LOOKUP_COLUMNS);
   if (error) {
     throw new Error(error.message);
   }
@@ -196,7 +348,8 @@ async function updateClientRow(
  */
 export async function resolveOrCreateClientIdForTask(
   input: TaskClientLinkInput,
-  supabaseClient?: SupabaseClient | null
+  supabaseClient?: SupabaseClient | null,
+  deps?: TaskClientLexofficeDeps
 ): Promise<string | null> {
   const companyName = resolveTaskCompanyName(input);
   if (!companyName) {
@@ -221,6 +374,10 @@ export async function resolveOrCreateClientIdForTask(
 
   if (existing) {
     await updateClientRow(supabase, existing.id, writePayload);
+    const linkedId = writePayload.lexoffice_id || rowLexofficeId(existing);
+    if (!linkedId && existing.is_approved === true) {
+      await linkApprovedClientToLexoffice(supabase, existing.id, companyName, input, deps);
+    }
     return existing.id;
   }
 
@@ -277,13 +434,19 @@ export async function resolveOrCreateClientIdForTask(
     throw new Error(error.message);
   }
 
-  return typeof data?.id === "string" ? data.id : null;
+  const createdId = typeof data?.id === "string" ? data.id : null;
+  if (createdId && !writePayload.lexoffice_id) {
+    await linkApprovedClientToLexoffice(supabase, createdId, companyName, input, deps);
+  }
+  return createdId;
 }
 
 export async function attachClientIdToTaskPayload(
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  supabaseClient?: SupabaseClient | null,
+  deps?: TaskClientLexofficeDeps
 ): Promise<Record<string, unknown>> {
-  const supabase = createSupabaseAdminClient();
+  const supabase = supabaseClient ?? createSupabaseAdminClient();
   if (!supabase) {
     throw new Error("Supabase admin client is not configured. Set SUPABASE_SERVICE_ROLE_KEY.");
   }
@@ -306,13 +469,15 @@ export async function attachClientIdToTaskPayload(
   // Also sanitize on the task payload itself so tasks never store "".
   const sanitizedLexofficeContactId = sanitizeLexofficeId(payload.lexoffice_contact_id);
 
-  const clientId = await resolveOrCreateClientIdForTask(linkInput, supabase);
+  const clientId = await resolveOrCreateClientIdForTask(linkInput, supabase, deps);
   if (!clientId) {
     return {
       ...payload,
       lexoffice_contact_id: sanitizedLexofficeContactId,
     };
   }
+
+  const storedLexofficeId = sanitizedLexofficeContactId || (await readStoredLexofficeId(supabase, clientId));
 
   const contactId = await ensureCrmContactWithEmails(supabase, {
     companyId: clientId,
@@ -327,7 +492,7 @@ export async function attachClientIdToTaskPayload(
   return {
     ...payload,
     client_id: clientId,
-    lexoffice_contact_id: sanitizedLexofficeContactId,
+    lexoffice_contact_id: storedLexofficeId,
     ...(contactId ? { contact_id: contactId } : {}),
   };
 }

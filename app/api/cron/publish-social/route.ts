@@ -10,6 +10,7 @@ export const dynamic = "force-dynamic";
  *
  * Vercel Cron / external scheduler endpoint that publishes any social_posts
  * whose status = 'scheduled' and scheduled_at <= NOW().
+ * Posts deleted from the scheduler, or no longer queued, are skipped.
  *
  * Security: callers must supply the correct CRON_SECRET value in one of:
  *   - Authorization: Bearer <secret>      (Vercel Cron default)
@@ -49,7 +50,7 @@ export async function GET(request: NextRequest) {
     const result = await publishDuePosts(supabase);
 
     console.info(
-      `[cron/publish-social] Done — processed=${result.processed} successful=${result.successful} failed=${result.failed}`
+      `[cron/publish-social] Done — processed=${result.processed} successful=${result.successful} failed=${result.failed} skipped=${result.skipped}`
     );
 
     return NextResponse.json({
@@ -57,6 +58,7 @@ export async function GET(request: NextRequest) {
       processed: result.processed,
       successful: result.successful,
       failed: result.failed,
+      skipped: result.skipped,
       outcomes: result.outcomes,
     });
   } catch (error) {

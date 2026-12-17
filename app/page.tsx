@@ -16,6 +16,7 @@ import { useAuthRole } from "@/app/contexts/AuthRoleContext";
 import { PERMISSION_DENIED_QUERY } from "@/lib/permissionDenied";
 import { updateTaskStatus } from "@/app/actions/tasks";
 import { supabase } from "@/lib/supabaseClient";
+import { pickDefaultBookingContact } from "@/lib/crmClientContacts";
 import { buildFinalizeShootPayload } from "@/lib/finalizeShootPayload";
 import { uploadSocialDeliverableFiles } from "@/lib/socialDeliverableUpload";
 import {
@@ -24,6 +25,7 @@ import {
   normalizeBracketSize,
   parseBracketSizeForDb,
 } from "@/lib/bracketSize";
+import { normalizeSocialHandle } from "@/lib/socialHandles";
 
 type AmountType = "Net" | "Gross";
 type PhotoshootType =
@@ -38,6 +40,22 @@ type PhotoshootType =
   | "Mini Session"
   | "Event";
 type ItemType = "Service" | "Product";
+
+type PlannerTaskLinkOption = {
+  id: string;
+  label: string;
+};
+
+function formatPlannerTaskLinkLabel(
+  title: string | null | undefined,
+  clientName: string | null | undefined,
+  status?: string | null
+): string {
+  const name = typeof title === "string" && title.trim() ? title.trim() : "Untitled task";
+  const client = typeof clientName === "string" ? clientName.trim() : "";
+  const base = client ? `${name} · ${client}` : name;
+  return (status ?? "").trim().toLowerCase() === "completed" ? `${base} (Completed)` : base;
+}
 type PreviewPreference = "first" | "middle" | "last";
 
 function splitContactPerson(fullName: string): { firstName: string; lastName: string } {
@@ -76,6 +94,8 @@ type Client = {
   email?: string | null;
   phone?: string | null;
   lexoffice_contact_id: string | null;
+  instagram?: string | null;
+  tiktok?: string | null;
 };
 
 type CatalogItem = {
@@ -102,6 +122,8 @@ type ClientDirectoryEntry = {
   email: string;
   phone: string;
   lexoffice_contact_id: string;
+  instagram: string;
+  tiktok: string;
 };
 
 type ClientNameOption = SelectOption & {
@@ -123,6 +145,7 @@ type CrmContactDirectoryEntry = {
   billingCountry: string;
   primaryEmail: string;
   ccEmails: string[];
+  isPrimary?: boolean;
 };
 
 type ContactPersonOption = SelectOption & {
@@ -178,6 +201,8 @@ type TaskSupabasePayload = {
   linked_item_id: string | null;
   local_open_path: string | null;
   bracket_size?: number | null;
+  instagram: string | null;
+  tiktok: string | null;
 };
 
 const selectStyles = {
@@ -309,7 +334,10 @@ function HomeContent() {
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [uploadTask, setUploadTask] = useState<BoardTask | null>(null);
-  const [allBoardTasks, setAllBoardTasks] = useState<BoardTask[]>([]);
+  const [plannerTaskOptions, setPlannerTaskOptions] = useState<PlannerTaskLinkOption[]>([]);
+  const [linkedPlannerTaskId, setLinkedPlannerTaskId] = useState<string | null>(null);
+  const initialLinkedPlannerTaskIdRef = useRef<string | null>(null);
+  const plannerLinkReadyRef = useRef(false);
   const [linkedItemId, setLinkedItemId] = useState<string | null>(null);
   const [localOpenPath, setLocalOpenPath] = useState("");
   const [softwareToast, setSoftwareToast] = useState<{ message: string; isError: boolean } | null>(null);
@@ -330,6 +358,8 @@ function HomeContent() {
   const [hasSeparateInvoiceEmail, setHasSeparateInvoiceEmail] = useState(false);
   const [invoiceEmailAddress, setInvoiceEmailAddress] = useState("");
   const [phone, setPhone] = useState("");
+  const [instagram, setInstagram] = useState("");
+  const [tiktok, setTiktok] = useState("");
   const [services, setServices] = useState<LineItem[]>([{ name: "", quantity: 1, price: 0, lexoffice_id: null }]);
   const [products, setProducts] = useState<LineItem[]>([{ name: "", quantity: 1, price: 0, lexoffice_id: null }]);
   const [taxPercentage, setTaxPercentage] = useState(19);
@@ -415,6 +445,11 @@ function HomeContent() {
     label: client.company_name,
     client,
   }));
+  const selectedClientProfile = useMemo(
+    () => clientDirectory.find((client) => client.id != null && client.id === selectedClientId) ?? null,
+    [clientDirectory, selectedClientId]
+  );
+
   const selectedClientNameOption = useMemo<ClientNameOption | null>(() => {
     const trimmedName = companyName.trim();
     if (!trimmedName) {
@@ -541,7 +576,7 @@ function HomeContent() {
       supabase
         .from("clients")
         .select(
-          "id, company_name, street, zip_code, city, country, address_supplement, billing_street, billing_city, billing_postal_code, billing_country, email, phone, lexoffice_contact_id, lexoffice_id, contact_persons"
+          "id, company_name, street, zip_code, city, country, address_supplement, billing_street, billing_city, billing_postal_code, billing_country, email, phone, lexoffice_contact_id, lexoffice_id, contact_persons, instagram, tiktok"
         )
         .order("company_name", { ascending: true }),
       supabase
@@ -595,6 +630,8 @@ function HomeContent() {
           first_name,
           last_name,
           phone,
+          role,
+          is_primary,
           company_id,
           clients!contacts_company_id_fkey (
             id,
@@ -664,6 +701,7 @@ function HomeContent() {
               .filter((e) => e.is_cc && typeof e.email === "string")
               .map((e) => String(e.email).trim())
               .filter(Boolean),
+            isPrimary: row.is_primary === true,
           } satisfies CrmContactDirectoryEntry;
         });
         console.info(`[booking] loaded ${nextContacts.length} contacts via browser Supabase fallback`);
@@ -708,6 +746,10 @@ function HomeContent() {
             billingCountry: (client.billing_country || client.country || "").trim(),
             primaryEmail: typeof person.email === "string" ? person.email.trim() : "",
             ccEmails: [],
+            isPrimary:
+              person.isPrimary === true ||
+              person.is_primary === true ||
+              !synthesized.some((item) => item.companyId === companyId),
           });
         }
       }
@@ -741,6 +783,8 @@ function HomeContent() {
       email?: string | null;
       phone?: string | null;
       lexoffice_contact_id?: string | null;
+      instagram?: string | null;
+      tiktok?: string | null;
     }) => {
       const companyNameValue = (record.company_name ?? "").trim();
       if (!companyNameValue) {
@@ -760,6 +804,8 @@ function HomeContent() {
         email: existing?.email || record.email || "",
         phone: existing?.phone || record.phone || "",
         lexoffice_contact_id: existing?.lexoffice_contact_id || record.lexoffice_contact_id || "",
+        instagram: existing?.instagram || record.instagram || "",
+        tiktok: existing?.tiktok || record.tiktok || "",
       };
       mergedClients.set(key, nextEntry);
     };
@@ -864,6 +910,8 @@ function HomeContent() {
     setHasSeparateInvoiceEmail(false);
     setInvoiceEmailAddress("");
     setPhone("");
+    setInstagram("");
+    setTiktok("");
     setServices([{ name: "", quantity: 1, price: 0, lexoffice_id: null }]);
     setProducts([{ name: "", quantity: 1, price: 0, lexoffice_id: null }]);
     setTaxPercentage(19);
@@ -885,8 +933,122 @@ function HomeContent() {
     setPreservedTaskTitle("");
     setFormError(null);
     setLinkedItemId(null);
+    setLinkedPlannerTaskId(null);
+    initialLinkedPlannerTaskIdRef.current = null;
+    plannerLinkReadyRef.current = false;
     setLocalOpenPath("");
     setSoftwareToast(null);
+  };
+
+  useEffect(() => {
+    if (!showBookingModal || !supabase) {
+      plannerLinkReadyRef.current = false;
+      return;
+    }
+
+    let cancelled = false;
+    plannerLinkReadyRef.current = false;
+    setLinkedPlannerTaskId(null);
+    initialLinkedPlannerTaskIdRef.current = null;
+
+    const loadPlannerTasks = async () => {
+      const { data, error } = await supabase
+        .from("studio_tasks")
+        .select("id, title, client_name, status")
+        .neq("status", "completed")
+        .neq("status", "template")
+        .order("title", { ascending: true });
+
+      if (cancelled) {
+        return;
+      }
+
+      if (error) {
+        console.warn("[booking] planner tasks:", error.message);
+        setPlannerTaskOptions([]);
+        setLinkedPlannerTaskId(null);
+        initialLinkedPlannerTaskIdRef.current = null;
+        plannerLinkReadyRef.current = true;
+        return;
+      }
+
+      const options: PlannerTaskLinkOption[] = (data ?? []).map((row) => ({
+        id: String(row.id),
+        label: formatPlannerTaskLinkLabel(row.title, row.client_name, row.status),
+      }));
+
+      let selectedId: string | null = null;
+      if (editingTaskId) {
+        const { data: linkedRows, error: linkedError } = await supabase
+          .from("studio_tasks")
+          .select("id, title, client_name, status")
+          .eq("photoshoot_id", editingTaskId)
+          .order("order_index", { ascending: true });
+
+        if (!cancelled && !linkedError && linkedRows && linkedRows.length > 0) {
+          const preferred =
+            linkedRows.find((row) => {
+              const status = String(row.status ?? "").trim().toLowerCase();
+              return status !== "completed" && status !== "template";
+            }) ?? linkedRows[0];
+          selectedId = String(preferred.id);
+          if (!options.some((option) => option.id === selectedId)) {
+            options.unshift({
+              id: selectedId,
+              label: formatPlannerTaskLinkLabel(preferred.title, preferred.client_name, preferred.status),
+            });
+          }
+        }
+      }
+
+      if (cancelled) {
+        return;
+      }
+      setPlannerTaskOptions(options);
+      setLinkedPlannerTaskId(selectedId);
+      initialLinkedPlannerTaskIdRef.current = selectedId;
+      plannerLinkReadyRef.current = true;
+    };
+
+    void loadPlannerTasks();
+    return () => {
+      cancelled = true;
+    };
+  }, [showBookingModal, editingTaskId]);
+
+  const syncLinkedPlannerTask = async (bookingId: string): Promise<string | null> => {
+    if (!supabase || !plannerLinkReadyRef.current) {
+      return null;
+    }
+    const previousId = initialLinkedPlannerTaskIdRef.current;
+    const nextId = linkedPlannerTaskId;
+    if (previousId === nextId) {
+      return null;
+    }
+
+    if (previousId) {
+      const { error } = await supabase
+        .from("studio_tasks")
+        .update({ photoshoot_id: null })
+        .eq("id", previousId)
+        .eq("photoshoot_id", bookingId);
+      if (error) {
+        return error.message;
+      }
+    }
+
+    if (nextId) {
+      const { error } = await supabase
+        .from("studio_tasks")
+        .update({ photoshoot_id: bookingId })
+        .eq("id", nextId);
+      if (error) {
+        return error.message;
+      }
+    }
+
+    initialLinkedPlannerTaskIdRef.current = nextId;
+    return null;
   };
 
   const closeModal = () => {
@@ -951,6 +1113,8 @@ function HomeContent() {
     setHasSeparateInvoiceEmail(task.hasSeparateInvoiceEmail ?? false);
     setInvoiceEmailAddress(task.invoiceEmailAddress ?? "");
     setPhone(task.phone);
+    setInstagram(task.instagram);
+    setTiktok(task.tiktok);
     setServices(
       task.services.length > 0
         ? ensureSingleTrailingEmptyRow(task.services)
@@ -1045,18 +1209,21 @@ function HomeContent() {
       setCountry(option.client.country ?? "");
       setLexofficeContactId(option.client.lexoffice_contact_id ?? "");
 
-      // Clear a contact that belongs to a different business so the filtered
-      // Contact Person list stays coherent with this company.
-      if (
-        selectedContactId &&
-        crmContacts.some(
-          (contact) =>
-            contact.id === selectedContactId &&
-            nextClientId &&
-            contact.companyId &&
-            contact.companyId !== nextClientId
-        )
-      ) {
+      const companyContacts = crmContacts.filter((contact) => contact.companyId === nextClientId);
+      const currentBelongs =
+        Boolean(selectedContactId) && companyContacts.some((contact) => contact.id === selectedContactId);
+      if (!currentBelongs) {
+        const primary = pickDefaultBookingContact(companyContacts);
+        if (primary) {
+          const isPersistedContact =
+            Boolean(primary.id) && !primary.id.startsWith("lex-") && /^[0-9a-f-]{36}$/i.test(primary.id);
+          setSelectedContactId(isPersistedContact ? primary.id : null);
+          setContactPerson(primary.fullName);
+          setEmail(primary.primaryEmail);
+          setEmailCc(primary.ccEmails.join(", "));
+          setPhone(primary.phone || option.client.phone || "");
+          return;
+        }
         setSelectedContactId(null);
         setContactPerson("");
         setEmail("");
@@ -1275,6 +1442,17 @@ function HomeContent() {
       return;
     }
 
+    const instagramHandle = normalizeSocialHandle(instagram, "instagram");
+    if (!instagramHandle.ok) {
+      setFormError(instagramHandle.error);
+      return;
+    }
+    const tiktokHandle = normalizeSocialHandle(tiktok, "tiktok");
+    if (!tiktokHandle.ok) {
+      setFormError(tiktokHandle.error);
+      return;
+    }
+
     const { firstName: contactFirstName, lastName: contactLastName } = splitContactPerson(contactPerson);
 
     setIsSubmitting(true);
@@ -1308,6 +1486,11 @@ function HomeContent() {
       setIsSubmitting(false);
       if (error) {
         setFormError(error.message);
+        return;
+      }
+      const linkError = await syncLinkedPlannerTask(editingTaskId);
+      if (linkError) {
+        setFormError(`Booking saved, but the planner task link failed: ${linkError}`);
         return;
       }
       closeModal();
@@ -1405,6 +1588,8 @@ function HomeContent() {
       ...(isImmobilienPhotoshootType(photoshootType)
         ? { bracket_size: parseBracketSizeForDb(bracketSize, { photoshootType, fallback: 5 }) }
         : { bracket_size: null }),
+      instagram: instagramHandle.handle,
+      tiktok: tiktokHandle.handle,
     };
 
     if (editingTaskId) {
@@ -1421,6 +1606,11 @@ function HomeContent() {
         setFormError(updateBody?.error ?? `Could not update booking (HTTP ${updateResponse.status}).`);
         return;
       }
+      const linkError = await syncLinkedPlannerTask(editingTaskId);
+      if (linkError) {
+        setFormError(`Booking saved, but the planner task link failed: ${linkError}`);
+        return;
+      }
     } else {
       const createResponse = await fetch("/api/tasks/create", {
         method: "POST",
@@ -1434,6 +1624,14 @@ function HomeContent() {
       if (!createResponse.ok) {
         setFormError(createBody?.error ?? `Could not create booking (HTTP ${createResponse.status}).`);
         return;
+      }
+      const createdId = typeof createBody?.id === "string" ? createBody.id : "";
+      if (createdId && linkedPlannerTaskId) {
+        const linkError = await syncLinkedPlannerTask(createdId);
+        if (linkError) {
+          setFormError(`Booking created, but the planner task link failed: ${linkError}`);
+          return;
+        }
       }
     }
 
@@ -1651,7 +1849,6 @@ function HomeContent() {
                 onTaskMoved={handleTaskMoved}
                 onEditedIntercept={handleEditedIntercept}
                 showArchived={showArchiveView}
-                onBoardChange={setAllBoardTasks}
               />
             </div>
             <div className="min-w-0">
@@ -1666,7 +1863,6 @@ function HomeContent() {
               onTaskMoved={handleTaskMoved}
               onEditedIntercept={handleEditedIntercept}
               showArchived={showArchiveView}
-              onBoardChange={setAllBoardTasks}
             />
           </div>
         )}
@@ -2266,6 +2462,40 @@ function HomeContent() {
                         <option value="Event">Event</option>
                       </select>
                     </label>
+                    {isAdmin ? (
+                      <>
+                        <label className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                          Instagram
+                          <input
+                            value={instagram}
+                            onChange={(event) => setInstagram(event.target.value)}
+                            placeholder="@handle or profile URL"
+                            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none ring-zinc-400 focus:ring-2 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                          />
+                          <span className="mt-1 block text-[11px] font-normal text-zinc-500">
+                            Optional booking override. Leave blank to use the client profile
+                            {selectedClientProfile?.instagram
+                              ? ` (${selectedClientProfile.instagram})`
+                              : ""}
+                            .
+                          </span>
+                        </label>
+                        <label className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                          TikTok
+                          <input
+                            value={tiktok}
+                            onChange={(event) => setTiktok(event.target.value)}
+                            placeholder="@handle or profile URL"
+                            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none ring-zinc-400 focus:ring-2 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                          />
+                          <span className="mt-1 block text-[11px] font-normal text-zinc-500">
+                            Optional booking override. Leave blank to use the client profile
+                            {selectedClientProfile?.tiktok ? ` (${selectedClientProfile.tiktok})` : ""}
+                            .
+                          </span>
+                        </label>
+                      </>
+                    ) : null}
                     {isImmobilienPhotoshootType(photoshootType) ? (
                       <label className="sm:col-span-2 text-sm font-medium text-zinc-700 dark:text-zinc-300">
                         Bracket Size
@@ -2403,29 +2633,26 @@ function HomeContent() {
                       ) : null}
                     </div>
                     <label className="sm:col-span-2 text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                      Link to Shoot / Task
+                      Link Task
                       <select
-                        value={linkedItemId ?? ""}
-                        onChange={(event) => setLinkedItemId(event.target.value || null)}
+                        value={linkedPlannerTaskId ?? ""}
+                        onChange={(event) => setLinkedPlannerTaskId(event.target.value || null)}
                         className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none ring-zinc-400 focus:ring-2 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
                       >
                         <option value="">— No link —</option>
-                        {allBoardTasks
-                          .filter((t) => t.id !== editingTaskId)
-                          .map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {[t.photoshootType, t.companyName, t.shootLocation].filter(Boolean).join(" · ") || t.taskTitle || t.id}
-                            </option>
-                          ))}
+                        {plannerTaskOptions.map((task) => (
+                          <option key={task.id} value={task.id}>
+                            {task.label}
+                          </option>
+                        ))}
                       </select>
-                      {linkedItemId ? (() => {
-                        const linked = allBoardTasks.find((t) => t.id === linkedItemId);
-                        return linked ? (
-                          <span className="mt-1 inline-flex items-center gap-1 rounded-md border border-violet-400/50 bg-violet-50 px-2 py-0.5 text-xs font-medium text-violet-700 dark:border-violet-600/40 dark:bg-violet-950/30 dark:text-violet-300">
-                            🔗 Linked to: {[linked.photoshootType, linked.companyName, linked.shootLocation].filter(Boolean).join(" · ") || linked.taskTitle || linked.id}
-                          </span>
-                        ) : null;
-                      })() : null}
+                      {linkedPlannerTaskId ? (
+                        <span className="mt-1 inline-flex items-center gap-1 rounded-md border border-violet-400/50 bg-violet-50 px-2 py-0.5 text-xs font-medium text-violet-700 dark:border-violet-600/40 dark:bg-violet-950/30 dark:text-violet-300">
+                          🔗 Linked to:{" "}
+                          {plannerTaskOptions.find((task) => task.id === linkedPlannerTaskId)?.label ??
+                            "Planner task"}
+                        </span>
+                      ) : null}
                     </label>
                   </div>
                 ) : null}

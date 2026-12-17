@@ -1,3 +1,9 @@
+import {
+  AmbiguousLexofficeContactError,
+  decideLexofficeContactMatch,
+  type LexofficeContactCandidate,
+} from "@/lib/lexofficeContactMatch";
+
 const LEXOFFICE_API_BASE_URL = "https://api.lexoffice.io/v1";
 const DEFAULT_LEXOFFICE_APP_BASE_URL = "https://app.lexware.de";
 const LEXOFFICE_INTER_REQUEST_DELAY_MS = 250;
@@ -19,7 +25,7 @@ function enqueueLexofficeRequest<T>(operation: () => Promise<T>): Promise<T> {
   return next;
 }
 
-async function lexofficeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+export async function lexofficeApiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   return enqueueLexofficeRequest(async () => {
     let lastResponse: Response | undefined;
 
@@ -102,6 +108,8 @@ export interface CreateLexofficeInvoiceResult {
   resourceUri: string | null;
   invoiceViewUrl: string;
   voucherNumber: string | null;
+  /** Lexware customer contact used or created for this invoice. */
+  lexofficeContactId: string | null;
 }
 
 export interface LexofficeInvoiceDetails {
@@ -163,8 +171,25 @@ interface LexofficeVoucherListResponse {
 
 const UNPAID_SALES_VOUCHER_TYPES = ["invoice", "salesinvoice", "downpaymentinvoice"] as const;
 
+interface LexofficeContactListItem {
+  id?: string;
+  archived?: boolean;
+  company?: {
+    name?: string;
+    contactPersons?: Array<{ emailAddress?: string }>;
+  };
+  person?: { firstName?: string; lastName?: string; emailAddress?: string };
+  emailAddresses?: {
+    business?: string[];
+    office?: string[];
+    private?: string[];
+    other?: string[];
+  };
+}
+
 interface LexofficeContactListResponse {
-  content?: Array<{ id?: string }>;
+  content?: LexofficeContactListItem[];
+  last?: boolean;
 }
 
 function pickFirstEmail(values: string[] | undefined): string | null {
@@ -217,7 +242,7 @@ async function fetchLexofficeVoucherListPage(params: {
     sort: "voucherDate,ASC",
   });
 
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/voucherlist?${searchParams.toString()}`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/voucherlist?${searchParams.toString()}`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -268,6 +293,42 @@ export async function listLexofficeUnpaidSalesInvoices(): Promise<LexofficeVouch
 
 const lexofficeContactEmailCache = new Map<string, string | null>();
 
+export async function listLexofficeContactEmailAddresses(contactId: string): Promise<string[]> {
+  const trimmedId = contactId.trim();
+  if (!trimmedId) {
+    return [];
+  }
+  const apiKey = getLexofficeApiKey();
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts/${encodeURIComponent(trimmedId)}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    },
+  });
+  if (!response.ok) {
+    const detail = await readLexofficeError(response);
+    throw new Error(`Lexoffice contact lookup failed (${response.status} ${response.statusText}): ${detail}`);
+  }
+  const payload = (await response.json()) as LexofficeContactResponse;
+  const values = [
+    ...(payload.emailAddresses?.business ?? []),
+    ...(payload.emailAddresses?.office ?? []),
+    ...(payload.emailAddresses?.private ?? []),
+    ...(payload.emailAddresses?.other ?? []),
+    payload.person?.emailAddress,
+    ...(payload.company?.contactPersons ?? []).map((person) => person.emailAddress),
+  ];
+  const emails: string[] = [];
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) {
+      emails.push(trimmed);
+    }
+  }
+  return emails;
+}
+
 export async function getLexofficeContactEmail(contactId: string): Promise<string | null> {
   const trimmedId = contactId.trim();
   if (!trimmedId) {
@@ -280,7 +341,7 @@ export async function getLexofficeContactEmail(contactId: string): Promise<strin
   }
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/contacts/${encodeURIComponent(trimmedId)}`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts/${encodeURIComponent(trimmedId)}`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -458,33 +519,137 @@ function buildBillingAddress(data: {
   };
 }
 
+function lexofficeListContactEmails(item: LexofficeContactListItem): string[] {
+  const values = [
+    ...(item.emailAddresses?.business ?? []),
+    ...(item.emailAddresses?.office ?? []),
+    ...(item.emailAddresses?.private ?? []),
+    ...(item.emailAddresses?.other ?? []),
+    item.person?.emailAddress,
+    ...(item.company?.contactPersons ?? []).map((person) => person.emailAddress),
+  ];
+  const emails: string[] = [];
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) {
+      emails.push(trimmed);
+    }
+  }
+  return emails;
+}
+
+function lexofficeListContactName(item: LexofficeContactListItem): string {
+  const companyName = item.company?.name?.trim() ?? "";
+  if (companyName) {
+    return companyName;
+  }
+  return [item.person?.firstName, item.person?.lastName]
+    .map((part) => part?.trim() ?? "")
+    .filter(Boolean)
+    .join(" ");
+}
+
+export async function listLexofficeCustomerContacts(filter: {
+  email?: string;
+  name?: string;
+}): Promise<LexofficeContactCandidate[]> {
+  const email = filter.email?.trim() ?? "";
+  const name = filter.name?.trim() ?? "";
+  if (!email && !name) {
+    return [];
+  }
+
+  const apiKey = getLexofficeApiKey();
+  const matches: LexofficeContactCandidate[] = [];
+
+  for (let page = 0; page < 20; page += 1) {
+    const params = new URLSearchParams({
+      customer: "true",
+      page: String(page),
+      size: "100",
+    });
+    if (email) {
+      params.set("email", email);
+    }
+    if (name) {
+      params.set("name", name);
+    }
+
+    const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts?${params.toString()}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+      },
+    });
+
+    if (!response.ok) {
+      const detail = await readLexofficeError(response);
+      throw new Error(`Lexoffice contact lookup failed (${response.status} ${response.statusText}): ${detail}`);
+    }
+
+    const payload = (await response.json()) as LexofficeContactListResponse;
+    const content = Array.isArray(payload.content) ? payload.content : [];
+    for (const item of content) {
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      if (!id) {
+        continue;
+      }
+      matches.push({
+        id,
+        name: lexofficeListContactName(item),
+        archived: item.archived === true,
+        emails: lexofficeListContactEmails(item),
+      });
+    }
+
+    if (payload.last === true || content.length === 0) {
+      break;
+    }
+  }
+
+  return matches;
+}
+
 export async function findLexofficeContactByEmail(email: string): Promise<string | null> {
   const trimmedEmail = email.trim();
   if (trimmedEmail.length < 3) {
     return null;
   }
 
-  const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(
-    `${LEXOFFICE_API_BASE_URL}/contacts?email=${encodeURIComponent(trimmedEmail)}&customer=true`,
-    {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: "application/json",
-      },
+  const matches = await listLexofficeCustomerContacts({ email: trimmedEmail });
+  const firstActive = matches.find((match) => match.archived !== true);
+  return firstActive?.id ?? null;
+}
+
+export async function findExistingLexofficeContact(input: {
+  email?: string;
+  name?: string;
+}): Promise<
+  | { status: "existing"; lexofficeId: string }
+  | { status: "ambiguous"; via: "email" | "name"; matchCount: number }
+  | { status: "none" }
+> {
+  const email = input.email?.trim() ?? "";
+  const name = input.name?.trim() ?? "";
+  const emailMatches = email.length >= 3 ? await listLexofficeCustomerContacts({ email }) : [];
+  const needsNameLookup = emailMatches.filter((match) => match.archived !== true).length === 0;
+  const nameMatches = needsNameLookup && name ? await listLexofficeCustomerContacts({ name }) : [];
+  const decision = decideLexofficeContactMatch({ name, emailMatches, nameMatches });
+
+  switch (decision.action) {
+    case "link":
+      return { status: "existing", lexofficeId: decision.lexofficeId };
+    case "ambiguous":
+      return { status: "ambiguous", via: decision.via, matchCount: decision.matchCount };
+    case "create":
+    case "skip":
+      return { status: "none" };
+    default: {
+      const _exhaustive: never = decision;
+      return _exhaustive;
     }
-  );
-
-  if (!response.ok) {
-    const detail = await readLexofficeError(response);
-    throw new Error(`Lexoffice contact lookup failed (${response.status} ${response.statusText}): ${detail}`);
   }
-
-  const payload = (await response.json()) as LexofficeContactListResponse;
-  const firstMatch = Array.isArray(payload.content) ? payload.content[0] : undefined;
-  const id = typeof firstMatch?.id === "string" ? firstMatch.id.trim() : "";
-  return id || null;
 }
 
 export async function createLexofficeContact(data: CreateLexofficeContactData): Promise<string> {
@@ -543,7 +708,7 @@ export async function createLexofficeContact(data: CreateLexofficeContactData): 
       };
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/contacts`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -573,19 +738,31 @@ async function resolveLexofficeContactId(client: LexofficeClientDetails): Promis
     return explicitContactId;
   }
 
-  const email = client.email?.trim();
-  if (!email) {
+  const email = client.email?.trim() ?? "";
+  const invoiceName = client.invoiceName.trim();
+  const found = await findExistingLexofficeContact({
+    ...(email.length >= 3 ? { email } : {}),
+    ...(invoiceName ? { name: invoiceName } : {}),
+  });
+
+  switch (found.status) {
+    case "existing":
+      return found.lexofficeId;
+    case "ambiguous":
+      throw new AmbiguousLexofficeContactError(found.via, found.matchCount);
+    case "none":
+      break;
+    default: {
+      const _exhaustive: never = found;
+      return _exhaustive;
+    }
+  }
+
+  if (email.length < 3 || !invoiceName) {
     return null;
   }
 
-  const existingId = await findLexofficeContactByEmail(email);
-  if (existingId) {
-    return existingId;
-  }
-
-  const invoiceName = client.invoiceName.trim();
   const contactPersonName = client.contactPersonName?.trim() || invoiceName || "Client";
-
   return createLexofficeContact({
     email,
     invoiceName,
@@ -597,6 +774,92 @@ async function resolveLexofficeContactId(client: LexofficeClientDetails): Promis
     countryCode: client.countryCode,
     addressSupplement: client.addressSupplement,
   });
+}
+
+export type CreateLexofficeCustomerData = {
+  companyName?: string;
+  personName?: string;
+  email?: string;
+  phone?: string;
+  street?: string;
+  zip?: string;
+  city?: string;
+  country?: string;
+  addressSupplement?: string;
+};
+
+export function buildLexofficeCustomerRequest(data: CreateLexofficeCustomerData): Record<string, unknown> {
+  const companyName = data.companyName?.trim() ?? "";
+  const personName = data.personName?.trim() ?? "";
+  const email = data.email?.trim() ?? "";
+  const phone = data.phone?.trim() ?? "";
+  const { firstName, lastName } = splitPersonName(personName || companyName || "Client");
+  const billingAddress = buildBillingAddress(data);
+  const countryCode = billingAddress?.countryCode?.trim() ?? "";
+  const address =
+    billingAddress && /^[A-Z]{2}$/.test(countryCode) ? { ...billingAddress, countryCode } : undefined;
+
+  const contactPerson = personName
+    ? {
+        ...(firstName ? { firstName } : {}),
+        lastName,
+        ...(email ? { emailAddress: email } : {}),
+        ...(phone ? { phoneNumber: phone } : {}),
+        primary: true,
+      }
+    : null;
+
+  const body: Record<string, unknown> = {
+    version: 0,
+    roles: { customer: {} },
+    ...(address ? { addresses: { billing: [address] } } : {}),
+    ...(email ? { emailAddresses: { business: [email] } } : {}),
+    ...(phone ? { phoneNumbers: { business: [phone] } } : {}),
+  };
+
+  if (companyName) {
+    body.company = {
+      name: companyName,
+      ...(contactPerson ? { contactPersons: [contactPerson] } : {}),
+    };
+    return body;
+  }
+
+  if (!personName) {
+    throw new Error("A company or person name is required to create a Lexware contact.");
+  }
+
+  body.person = {
+    ...(firstName ? { firstName } : {}),
+    lastName,
+  };
+  return body;
+}
+
+export async function createLexofficeCustomerContact(data: CreateLexofficeCustomerData): Promise<string> {
+  const requestBody = buildLexofficeCustomerRequest(data);
+  const apiKey = getLexofficeApiKey();
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/contacts`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(requestBody),
+  });
+
+  if (!response.ok) {
+    const detail = await readLexofficeError(response);
+    throw new Error(`Lexoffice contact creation failed (${response.status} ${response.statusText}): ${detail}`);
+  }
+
+  const created = (await response.json()) as LexofficeCreateResourceResponse;
+  const id = typeof created.id === "string" ? created.id.trim() : "";
+  if (!id) {
+    throw new Error("Lexoffice contact creation succeeded but no contact id was returned.");
+  }
+  return id;
 }
 
 function buildLexofficeInvoicePayload(invoiceData: CreateLexofficeInvoiceData) {
@@ -698,7 +961,7 @@ function buildLexofficeInvoicePayload(invoiceData: CreateLexofficeInvoiceData) {
 }
 
 async function fetchInvoiceDocumentFileId(apiKey: string, invoiceId: string): Promise<string | null> {
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/invoices/${encodeURIComponent(invoiceId)}/document`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/invoices/${encodeURIComponent(invoiceId)}/document`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -726,11 +989,11 @@ export async function createLexofficeInvoice(
   const apiKey = getLexofficeApiKey();
   const finalize = invoiceData.finalize ?? false;
   // Ensure a Lexoffice contact exists for CRM sync, but invoice uses a one-time company address.
-  await resolveLexofficeContactId(invoiceData.client);
+  const lexofficeContactId = await resolveLexofficeContactId(invoiceData.client);
   const requestUrl = `${LEXOFFICE_API_BASE_URL}/invoices${finalize ? "?finalize=true" : ""}`;
   const requestBody = buildLexofficeInvoicePayload(invoiceData);
 
-  const response = await lexofficeFetch(requestUrl, {
+  const response = await lexofficeApiFetch(requestUrl, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -778,7 +1041,7 @@ export async function createLexofficeInvoice(
     console.warn(`[lexoffice] Invoice ${id} created, but voucherNumber lookup failed: ${message}`);
   }
 
-  return { id, documentFileId, resourceUri, invoiceViewUrl, voucherNumber };
+  return { id, documentFileId, resourceUri, invoiceViewUrl, voucherNumber, lexofficeContactId };
 }
 
 export function isLexofficeInvoicePaid(voucherStatus: string | null | undefined): boolean {
@@ -798,7 +1061,7 @@ export async function getLexofficeInvoice(invoiceId: string): Promise<LexofficeI
   }
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/invoices/${encodeURIComponent(trimmedId)}`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/invoices/${encodeURIComponent(trimmedId)}`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -851,7 +1114,7 @@ export async function getLexofficePdfBuffer(documentFileId: string): Promise<Buf
   }
 
   const apiKey = getLexofficeApiKey();
-  const response = await lexofficeFetch(
+  const response = await lexofficeApiFetch(
     `${LEXOFFICE_API_BASE_URL}/files/${encodeURIComponent(trimmedId)}`,
     {
       method: "GET",
@@ -919,7 +1182,7 @@ export async function uploadLexofficeVoucherFile(
   // Official Lexoffice files endpoint field name is `type` with value `voucher`.
   form.append("type", "voucher");
 
-  const response = await lexofficeFetch(`${LEXOFFICE_API_BASE_URL}/files`, {
+  const response = await lexofficeApiFetch(`${LEXOFFICE_API_BASE_URL}/files`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,

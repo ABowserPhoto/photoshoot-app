@@ -281,6 +281,21 @@ export async function POST(request: NextRequest) {
     let message: string | undefined;
 
     if (item.scheduledAt) {
+      const stillQueued = await supabase
+        .from("social_posts")
+        .select("id")
+        .eq("id", item.postId)
+        .maybeSingle();
+      if (stillQueued.error) {
+        return NextResponse.json({ error: stillQueued.error.message }, { status: 400 });
+      }
+      if (!stillQueued.data?.id) {
+        return NextResponse.json(
+          { error: `Post not found: ${item.postId}` },
+          { status: 404 }
+        );
+      }
+
       const eligibility = canUseMetaNativeSchedule(item.scheduledAt, postType);
       if (!eligibility.ok) {
         scheduleMode = "local";

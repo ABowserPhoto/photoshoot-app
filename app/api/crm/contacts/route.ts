@@ -29,6 +29,7 @@ export type CrmContactRecord = {
   emails: CrmContactEmail[];
   primaryEmail: string;
   ccEmails: string[];
+  isPrimary: boolean;
 };
 
 const CONTACTS_SELECT = `
@@ -37,6 +38,9 @@ const CONTACTS_SELECT = `
   last_name,
   phone,
   role,
+  is_primary,
+  instagram,
+  tiktok,
   company_id,
   clients!contacts_company_id_fkey (
     id,
@@ -138,6 +142,7 @@ function mapContactRows(data: unknown[] | null): CrmContactRecord[] {
       emails,
       primaryEmail: primary,
       ccEmails,
+      isPrimary: row.is_primary === true,
     };
   });
 }

@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
 
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
+const COMFY_BASE_URL = resolveComfyBaseUrl();
 // Assembled at runtime so Node File Tracing doesn't try to bundle the ComfyUI install.
 const COMFY_DEFAULT_ROOT =
   process.env.COMFYUI_PATH?.trim() || ["C:", "ComfyUI_windows_portable", "ComfyUI"].join("/");

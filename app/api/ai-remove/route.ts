@@ -5,6 +5,9 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import sharp from "sharp";
 
+import { ComfyClientError, uploadBufferToComfy, usableLocalComfyInputDir } from "@/lib/comfy/comfyClient";
+import { explainComfyFailure, explainComfyResponse } from "@/lib/comfy/comfyErrors";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
 import { PHOTOS_ROOT } from "@/lib/photosPaths";
 import { sanitizeStoragePath } from "@/lib/sanitizeStoragePath.mjs";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
@@ -32,25 +35,6 @@ type WorkflowNode = {
     title?: string;
   };
 };
-
-function normalizeErrorMessage(value: unknown, fallback: string): string {
-  if (typeof value === "string" && value.trim()) {
-    return value;
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const msg = record.message;
-    if (typeof msg === "string" && msg.trim()) {
-      return msg;
-    }
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return fallback;
-    }
-  }
-  return fallback;
-}
 
 function normalizeFilenameInput(value: string): string {
   const trimmed = value.trim();
@@ -575,28 +559,28 @@ export async function POST(request: Request) {
         filename || imagePath
       )} source=${sourceResult.sourceType} ref=${sourceResult.sourceRef}`
     );
-    const comfyInputDir = process.env.COMFYUI_INPUT_DIR?.trim();
-    const comfyBase = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
-
-    if (!comfyInputDir) {
-      return NextResponse.json(
-        {
-          error:
-            "COMFYUI_INPUT_DIR is not configured. Set it to your ComfyUI installation's input folder so images can be copied for LoadImage.",
-          comfyQueued: false,
-        },
-        { status: 503 }
-      );
-    }
-
-    const inputRoot = path.resolve(comfyInputDir);
-    fs.mkdirSync(inputRoot, { recursive: true });
+    const comfyBase = resolveComfyBaseUrl();
     const safeFilename = path.basename(normalizeFilenameInput(filename || imagePath));
     const comfyFilename = `remove_${safeFilename}`.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const comfyInputPath = path.join(inputRoot, comfyFilename);
-    await sharp(sourceInput)
-      .resize({ width: 2048, height: 2048, fit: "inside" })
-      .toFile(comfyInputPath);
+    const localInputDir = usableLocalComfyInputDir();
+    let workflowImageName = comfyFilename;
+    if (localInputDir) {
+      const comfyInputPath = path.join(localInputDir, comfyFilename);
+      await sharp(sourceInput)
+        .resize({ width: 2048, height: 2048, fit: "inside" })
+        .toFile(comfyInputPath);
+    } else {
+      const resized = await sharp(sourceInput)
+        .resize({ width: 2048, height: 2048, fit: "inside" })
+        .png()
+        .toBuffer();
+      try {
+        workflowImageName = await uploadBufferToComfy(resized, `${path.parse(comfyFilename).name}.png`);
+      } catch (error) {
+        const failure = error instanceof ComfyClientError ? error.failure : explainComfyFailure(error);
+        return NextResponse.json({ error: failure.message, comfyQueued: false }, { status: failure.httpStatus });
+      }
+    }
 
     const outputBaseName = path.basename(safeFilename, path.extname(safeFilename));
     const derivedOutputDir =
@@ -609,7 +593,7 @@ export async function POST(request: Request) {
     console.info(
       `[ai-remove] comfy_output_prefix source=${typeof sourceInput === "string" ? path.resolve(sourceInput) : sourceResult.sourceRef} outputPrefix=${outputPrefix}`
     );
-    const { workflow, positivePrompt } = buildRemovalWorkflow(comfyFilename, outputPrefix, removalTarget);
+    const { workflow, positivePrompt } = buildRemovalWorkflow(workflowImageName, outputPrefix, removalTarget);
 
     const clientId = randomUUID();
     const promptUrl = `${comfyBase.replace(/\/$/, "")}/prompt`;
@@ -637,16 +621,13 @@ export async function POST(request: Request) {
       | null;
 
     if (!comfyResponse.ok) {
-      const comfyErrorMessage = normalizeErrorMessage(
-        comfyPayload?.message ?? comfyPayload?.detail ?? comfyPayload?.error ?? comfyPayload,
-        `ComfyUI error (${comfyResponse.status}).`
-      );
+      const failure = explainComfyResponse(comfyResponse.status, comfyPayload);
       return NextResponse.json(
         {
-          error: comfyErrorMessage,
+          error: failure.message,
           comfyQueued: false,
         },
-        { status: 502 }
+        { status: failure.httpStatus }
       );
     }
 
@@ -659,7 +640,7 @@ export async function POST(request: Request) {
       positivePrompt,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "AI object removal failed.";
-    return NextResponse.json({ error: message, comfyQueued: false }, { status: 400 });
+    const failure = explainComfyFailure(error);
+    return NextResponse.json({ error: failure.message, comfyQueued: false }, { status: failure.httpStatus });
   }
 }

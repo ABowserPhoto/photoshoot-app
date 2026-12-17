@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { attachClientIdToTaskPayload } from "@/lib/resolveTaskClientId";
 import { getAuthRole } from "@/lib/server/getAuthRole";
 import { normalizeBracketSize, parseBracketSizeForDb } from "@/lib/bracketSize";
+import { assignSocialHandleColumns } from "@/lib/socialHandles";
 
 export const dynamic = "force-dynamic";
 
@@ -105,6 +106,11 @@ export async function POST(request: Request) {
     } else {
       updateRow.bracket_size = normalizeBracketSize(parsed, 5);
     }
+  }
+
+  const socialError = assignSocialHandleColumns(updateRow);
+  if (socialError) {
+    return NextResponse.json({ error: socialError }, { status: 400 });
   }
 
   updateRow.updated_at = new Date().toISOString();

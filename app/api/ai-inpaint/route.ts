@@ -1,338 +1,182 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+
 import { NextResponse } from "next/server";
 
-import { readComfyUploadFilename } from "@/lib/comfy/comfyImageName";
-import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
+import { ComfyClientError, fetchComfyViewImage, queueComfyPrompt, uploadBufferToComfy, waitForComfyOutput } from "@/lib/comfy/comfyClient";
+import { copyOriginalMetadata } from "@/lib/comfy/copyOriginalMetadata";
+import { storeEditPreview, type EditPreviewSource } from "@/lib/comfy/editPreviewStore";
+import { encodeEditedToMatch } from "@/lib/comfy/matchEditedImage";
+import { parseObjectRemovalMode, validateObjectRemovalRequest } from "@/lib/comfy/objectRemovalOptions";
+import { buildObjectRemovalWorkflow, prepareObjectRemovalInputs } from "@/lib/comfy/objectRemovalWorkflow";
+import { localMergedFile } from "@/lib/comfy/saveEditedSibling";
+import { sanitizeStoragePath } from "@/lib/sanitizeStoragePath.mjs";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
+import { createServiceRoleClient } from "@/lib/server/supabaseServer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
-const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
-const COMFY_OUTPUT_DIR = process.env.COMFYUI_OUTPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "output");
-const SAVE_IMAGE_NODE_ID = "9";
-const POLL_INTERVAL_MS = 2500;
-const POLL_TIMEOUT_MS = 180_000;
+const FINALS_BUCKET = process.env.SUPABASE_FINALS_BUCKET?.trim() || "finals";
 
-type WorkflowNode = {
-  inputs?: Record<string, unknown>;
-  class_type?: string;
-  _meta?: { title?: string };
-};
-
-type ComfyOutputImage = {
-  filename?: string;
-  subfolder?: string;
-  type?: string;
-};
-
-type ComfyHistoryEntry = {
-  outputs?: Record<string, { images?: ComfyOutputImage[] }>;
-};
-
-function normalizeErrorMessage(value: unknown, fallback: string): string {
-  if (typeof value === "string" && value.trim()) {
-    return value;
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const msg = record.message;
-    if (typeof msg === "string" && msg.trim()) {
-      return msg;
-    }
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return fallback;
-    }
-  }
-  return fallback;
+function readField(form: FormData, key: string): string {
+  const value = form.get(key);
+  return typeof value === "string" ? value.trim() : "";
 }
 
-function loadObjectRemovalWorkflowTemplate(): Record<string, WorkflowNode> {
-  const workflowPath = path.join(process.cwd(), "lib", "comfy", "remove_objects.json");
-  const raw = fs.readFileSync(workflowPath, "utf8");
-  return JSON.parse(raw) as Record<string, WorkflowNode>;
+async function readBlob(value: FormDataEntryValue | null): Promise<Buffer | null> {
+  if (!value || typeof value === "string") {
+    return null;
+  }
+  const bytes = Buffer.from(await value.arrayBuffer());
+  return bytes.length > 0 ? bytes : null;
 }
 
-function selectPositivePrompt(removalTarget: string): string {
-  const t = removalTarget.toLowerCase();
-  if (t.includes("car") || t.includes("vehicle") || t.includes("trash") || t.includes("bin")) {
-    return "empty street, bare concrete driveway, asphalt, empty space, highly detailed texture";
+async function resolveFolder(folder: string, taskId: string): Promise<string> {
+  if (folder) {
+    return folder;
   }
-  if (t.includes("cable") || t.includes("wire")) {
-    return "background, wall texture, seamless, highly detailed";
+  if (!taskId) {
+    return "";
   }
-  if (t.includes("picture") || t.includes("frame") || t.includes("clutter") || t.includes("counter")) {
-    return "background, wall texture, seamless, highly detailed";
+  const supabase = createServiceRoleClient();
+  if (!supabase) {
+    return "";
   }
-  return "background, wall texture, seamless, empty space, highly detailed texture";
+  const { data } = await supabase.from("tasks").select("local_folder_name").eq("id", taskId).maybeSingle();
+  const value = (data as { local_folder_name?: unknown } | null)?.local_folder_name;
+  return typeof value === "string" ? value.trim() : "";
 }
 
-function selectNegativePrompt(removalTarget: string): string {
-  const target = removalTarget.trim() || "object";
-  return `${target}, blurry, distorted, artifacts, low quality, watermark`;
+async function downloadStorage(storagePath: string): Promise<Buffer | null> {
+  const safe = sanitizeStoragePath(storagePath);
+  if (!safe || safe.startsWith("_edit_previews/") || safe.startsWith("_studio_edits/")) {
+    return null;
+  }
+  const supabase = createServiceRoleClient();
+  if (!supabase) {
+    return null;
+  }
+  const { data, error } = await supabase.storage.from(FINALS_BUCKET).download(safe);
+  if (error || !data) {
+    return null;
+  }
+  return Buffer.from(await data.arrayBuffer());
 }
 
-/**
- * remove_objects.json graph:
- * - "1" LoadImage ← source photo
- * - "2" GroundingDinoSAMSegment ← text mask prompt (text mode)
- * - "5" GrowMask ← expands mask before inpaint
- * - "17" Checkpoint / "20" positive / "21" negative / "23" VAEEncodeForInpaint / "24" KSampler / "25" VAEDecode
- * - "9" SaveImage
- *
- * Manual mode replaces the segmenter mask with an uploaded mask LoadImage → ImageToMask → GrowMask.
- */
-function buildObjectRemovalWorkflow(
-  comfyImageName: string,
-  comfyMaskName: string,
-  prompt: string
-): Record<string, WorkflowNode> {
-  const workflow = loadObjectRemovalWorkflowTemplate();
-  const sourceNode = workflow["1"];
-  const segmentNode = workflow["2"];
-  const growMaskNode = workflow["5"];
-  const positiveNode = workflow["20"];
-  const negativeNode = workflow["21"];
-  const encodeNode = workflow["23"];
-  const samplerNode = workflow["24"];
-  const saveNode = workflow["9"];
-
-  if (
-    !sourceNode?.inputs ||
-    !segmentNode?.inputs ||
-    !growMaskNode?.inputs ||
-    !positiveNode?.inputs ||
-    !negativeNode?.inputs ||
-    !encodeNode?.inputs ||
-    !samplerNode?.inputs ||
-    !saveNode?.inputs
-  ) {
-    throw new Error(
-      "Object removal workflow is missing required nodes (1, 2, 5, 9, 20, 21, 23, or 24)."
-    );
-  }
-
-  sourceNode.inputs.image = comfyImageName;
-  saveNode.inputs.filename_prefix = "wf";
-  samplerNode.inputs.seed = Math.floor(Math.random() * 1_000_000_000_000_000);
-
-  const removalTarget = prompt.trim() || "unwanted object";
-  positiveNode.inputs.text = selectPositivePrompt(removalTarget);
-  negativeNode.inputs.text = selectNegativePrompt(removalTarget);
-
-  if (comfyMaskName) {
-    workflow["30"] = {
-      inputs: {
-        image: comfyMaskName,
-      },
-      class_type: "LoadImage",
-      _meta: { title: "Load Manual Mask" },
-    };
-    workflow["31"] = {
-      inputs: {
-        image: ["30", 0],
-        channel: "red",
-      },
-      class_type: "ImageToMask",
-      _meta: { title: "Manual Mask" },
-    };
-    growMaskNode.inputs.mask = ["31", 0];
-    // Drop text-segmentation from the executed graph so only the drawn mask is used.
-    delete workflow["2"];
-    delete workflow["3"];
-    delete workflow["10"];
-    delete workflow["11"];
-    delete workflow["12"];
-    delete workflow["13"];
-    delete workflow["15"];
-    return workflow;
-  }
-
-  segmentNode.inputs.prompt = removalTarget;
-  segmentNode.inputs.image = ["1", 0];
-  growMaskNode.inputs.mask = ["2", 1];
-  encodeNode.inputs.mask = ["5", 0];
-  return workflow;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function findOutputImage(entry: ComfyHistoryEntry): ComfyOutputImage | null {
-  const saveNodeOutput = entry.outputs?.[SAVE_IMAGE_NODE_ID];
-  const saveNodeImage = saveNodeOutput?.images?.find((item) => Boolean(item?.filename));
-  if (saveNodeImage?.filename) {
-    return saveNodeImage;
-  }
-
-  for (const node of Object.values(entry.outputs ?? {})) {
-    const imageCandidate = node.images?.find((item) => Boolean(item?.filename));
-    if (imageCandidate?.filename) {
-      return imageCandidate;
-    }
-  }
-  return null;
-}
-
-async function waitForComfyOutput(promptId: string): Promise<ComfyOutputImage> {
-  const historyUrl = `${COMFY_BASE_URL.replace(/\/$/, "")}/history/${encodeURIComponent(promptId)}`;
-  const deadline = Date.now() + POLL_TIMEOUT_MS;
-
-  while (Date.now() < deadline) {
-    const historyResponse = await fetchWithTimeout(
-      historyUrl,
-      { cache: "no-store" },
-      20_000
-    );
-    if (!historyResponse.ok) {
-      if (historyResponse.status !== 404) {
-        throw new Error(`Failed to fetch ComfyUI history (${historyResponse.status}).`);
-      }
-    } else {
-      const historyPayload = (await historyResponse.json().catch(() => null)) as
-        | Record<string, ComfyHistoryEntry>
-        | null;
-      const entry = historyPayload?.[promptId];
-      const outputImage = entry?.outputs ? findOutputImage(entry) : null;
-      if (outputImage?.filename) {
-        return outputImage;
-      }
-    }
-    await sleep(POLL_INTERVAL_MS);
-  }
-
-  throw new Error("Object removal timed out after 3 minutes.");
-}
-
-async function fetchComfyViewImage(outputImage: ComfyOutputImage): Promise<Buffer> {
-  const filename = outputImage.filename?.trim() ?? "";
-  if (!filename) {
-    throw new Error("ComfyUI output is missing a filename.");
-  }
-
-  const viewParams = new URLSearchParams({
-    filename,
-    subfolder: (outputImage.subfolder ?? "").trim(),
-    type: (outputImage.type ?? "output").trim() || "output",
-  });
-  const viewUrl = `${COMFY_BASE_URL.replace(/\/$/, "")}/view?${viewParams.toString()}`;
-  const viewResponse = await fetchWithTimeout(
-    viewUrl,
-    { cache: "no-store" },
-    30_000
-  );
-  if (viewResponse.ok) {
-    return Buffer.from(await viewResponse.arrayBuffer());
-  }
-
-  const outputRoot = path.resolve(COMFY_OUTPUT_DIR);
-  const fallbackPath = path.resolve(outputRoot, (outputImage.subfolder ?? "").trim(), path.basename(filename));
-  if (!fallbackPath.toLowerCase().startsWith(outputRoot.toLowerCase() + path.sep)) {
-    throw new Error("Invalid ComfyUI output path.");
-  }
-  if (!fs.existsSync(fallbackPath) || !fs.statSync(fallbackPath).isFile()) {
-    throw new Error(`Failed to fetch ComfyUI output image (${viewResponse.status}).`);
-  }
-  return fs.readFileSync(fallbackPath);
+function jsonError(message: string, status: number) {
+  return NextResponse.json({ error: message }, { status });
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return jsonError(staff.error, staff.status);
+  }
+
   try {
-    const body = (await request.json()) as {
-      comfyImageName?: string;
-      comfyMaskName?: string;
-      prompt?: string;
-    };
-
-    const comfyImageName = readComfyUploadFilename(body.comfyImageName);
-    const comfyMaskName = readComfyUploadFilename(body.comfyMaskName);
-    const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-
-    if (!comfyImageName) {
-      return NextResponse.json(
-        { error: "Upload the source image to ComfyUI before removing an object." },
-        { status: 400 }
-      );
+    const form = await request.formData();
+    const modeField = readField(form, "mode");
+    const prompt = readField(form, "prompt");
+    const fillPrompt = readField(form, "fillPrompt");
+    const filename = path.basename(readField(form, "filename") || "photo.jpg");
+    const storagePath = readField(form, "storagePath");
+    const taskId = readField(form, "taskId");
+    const requestedFolder = readField(form, "localFolderName");
+    const uploaded = await readBlob(form.get("image"));
+    const mask = parseObjectRemovalMode(modeField) === "mask" ? await readBlob(form.get("mask")) : null;
+    const validated = validateObjectRemovalRequest({
+      mode: modeField,
+      quality: readField(form, "quality"),
+      prompt,
+      fillPrompt,
+      hasMask: Boolean(mask),
+    });
+    if (!validated.ok) {
+      return jsonError(validated.message, validated.status);
     }
-    if (!comfyMaskName && !prompt) {
-      return NextResponse.json(
-        { error: "Draw a mask or enter a prompt describing what to remove." },
-        { status: 400 }
-      );
-    }
+    const { mode, quality } = validated;
 
-    const workflow = buildObjectRemovalWorkflow(comfyImageName, comfyMaskName, prompt);
+    const localFolderName = await resolveFolder(requestedFolder, taskId);
+    let original: Buffer | null = null;
+    let source: EditPreviewSource = "upload";
+    let resolvedStoragePath = "";
 
-    const promptResponse = await fetchWithTimeout(
-      `${COMFY_BASE_URL.replace(/\/$/, "")}/prompt`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt: workflow,
-          client_id: randomUUID(),
-        }),
-      },
-      20_000
-    );
-
-    const promptText = await promptResponse.text();
-    const promptPayload = (() => {
-      try {
-        return JSON.parse(promptText) as {
-          prompt_id?: string;
-          error?: unknown;
-          detail?: unknown;
-          message?: unknown;
-        } | null;
-      } catch {
-        return null;
+    if (storagePath) {
+      original = await downloadStorage(storagePath);
+      if (original) {
+        source = "storage";
+        resolvedStoragePath = sanitizeStoragePath(storagePath);
       }
-    })();
-
-    if (!promptResponse.ok) {
-      return NextResponse.json(
-        {
-          error: normalizeErrorMessage(
-            promptPayload?.message ?? promptPayload?.detail ?? promptPayload?.error ?? promptText,
-            `ComfyUI request failed (${promptResponse.status}).`
-          ),
-        },
-        { status: 502 }
+    }
+    if (!original && localFolderName) {
+      const localPath = localMergedFile(localFolderName, filename);
+      if (localPath && fs.existsSync(localPath) && fs.statSync(localPath).isFile()) {
+        original = fs.readFileSync(localPath);
+        source = "local";
+      }
+    }
+    if (!original && uploaded) {
+      original = uploaded;
+      source = "upload";
+    }
+    if (!original) {
+      return jsonError(
+        "Workflow could not read this photo, so nothing was changed. Open it from the shoot’s merged photos and try again.",
+        404
       );
     }
 
-    const promptId = promptPayload?.prompt_id?.trim() ?? "";
-    if (!promptId) {
-      return NextResponse.json({ error: "ComfyUI did not return a prompt_id." }, { status: 502 });
-    }
-
+    const prepared = await prepareObjectRemovalInputs(original, mask);
+    const stamp = `${Date.now()}_${randomUUID().slice(0, 8)}`;
+    const comfyImageName = await uploadBufferToComfy(prepared.image, `wf_src_${stamp}.png`);
+    const comfyMaskName = prepared.mask
+      ? await uploadBufferToComfy(prepared.mask, `wf_mask_${stamp}.png`)
+      : "";
+    const workflow = buildObjectRemovalWorkflow({
+      comfyImageName,
+      comfyMaskName,
+      prompt: validated.prompt,
+      quality,
+      fillPrompt: validated.fillPrompt,
+    });
+    const promptId = await queueComfyPrompt(workflow);
     console.info(
-      `[ai-inpaint] prompt_id=${promptId} comfy_source=${comfyImageName} comfy_mask=${comfyMaskName || "(text)"} prompt=${prompt || "(none)"}`
+      `[ai-inpaint] prompt_id=${promptId} mode=${mode} quality=${quality} ${prepared.width}x${prepared.height} source=${source} file=${filename}`
     );
-
-    const outputImage = await waitForComfyOutput(promptId);
-    const outputBuffer = await fetchComfyViewImage(outputImage);
-
-    const tempDir = path.join(process.cwd(), "public", "temp_ai");
-    fs.mkdirSync(tempDir, { recursive: true });
-    const outputFilename = `${promptId}_${path.basename(outputImage.filename ?? "inpaint.png")}`;
-    const destinationPath = path.join(tempDir, outputFilename);
-    fs.writeFileSync(destinationPath, outputBuffer);
+    const output = await waitForComfyOutput(promptId);
+    const outputBytes = await fetchComfyViewImage(output);
+    const matched = await encodeEditedToMatch(original, outputBytes, filename);
+    const withMetadata = await copyOriginalMetadata(original, matched.bytes, matched.extension);
+    const preview = await storeEditPreview(randomUUID(), withMetadata, {
+      filename,
+      storagePath: resolvedStoragePath,
+      localFolderName,
+      taskId,
+      source,
+      mimeType: matched.mimeType,
+    });
 
     return NextResponse.json({
       success: true,
-      promptId,
-      imageUrl: `/temp_ai/${encodeURIComponent(outputFilename)}`,
+      previewId: preview.id,
+      previewUrl: preview.previewUrl,
+      width: matched.width,
+      height: matched.height,
+      format: matched.format,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "AI inpaint failed.";
+    if (error instanceof ComfyClientError) {
+      console.error(`[ai-inpaint] ${error.failure.kind}`);
+      return jsonError(error.failure.message, error.failure.httpStatus);
+    }
+    const message = error instanceof Error ? error.message : "Object removal failed. The original photo was not changed.";
     console.error("[ai-inpaint]", message);
-    return NextResponse.json({ error: message }, { status: 400 });
+    return jsonError(
+      message.includes("not changed") ? message : `${message} The original photo was not changed.`,
+      400
+    );
   }
 }
