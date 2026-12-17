@@ -2,6 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 
+import {
+  DEFAULT_FLUX_FILL_PROMPT,
+  type ObjectRemovalQuality,
+} from "@/lib/comfy/objectRemovalOptions";
+
 type RemovalMode = "mask" | "prompt";
 type BrushMode = "brush" | "eraser";
 
@@ -35,6 +40,53 @@ const buttonSecondary =
   "inline-flex h-10 items-center justify-center rounded-lg border border-zinc-300 bg-white px-3 text-sm font-semibold text-zinc-700 transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800";
 const buttonPrimary =
   "inline-flex h-11 w-full items-center justify-center rounded-lg bg-zinc-900 px-4 text-sm font-semibold text-white transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300";
+const choiceSelected =
+  "inline-flex h-full min-h-11 w-full items-center justify-center rounded-lg bg-zinc-900 px-2 py-2 text-center text-sm font-semibold leading-tight text-white transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300";
+const choiceIdle =
+  "inline-flex h-full min-h-10 w-full items-center justify-center rounded-lg border border-zinc-300 bg-white px-2 py-2 text-center text-sm font-semibold leading-tight text-zinc-700 transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800";
+
+function qualityHint(quality: ObjectRemovalQuality): string {
+  switch (quality) {
+    case "lama":
+      return "About 1–5 seconds. Best for cables, spots, clutter, sky, walls, and floors.";
+    case "flux_fill":
+      return "Slower, finer detail. Best for cars, furniture, and textured backgrounds.";
+    default: {
+      const exhaustive: never = quality;
+      return exhaustive;
+    }
+  }
+}
+
+function removalStatus(mode: RemovalMode, quality: ObjectRemovalQuality): string {
+  switch (quality) {
+    case "lama":
+      return mode === "mask" ? "Removing the painted area…" : "Finding that object and removing it…";
+    case "flux_fill":
+      return mode === "mask" ? "Filling the painted area…" : "Finding that object and filling the background…";
+    default: {
+      const exhaustive: never = quality;
+      return exhaustive;
+    }
+  }
+}
+
+function removalHelp(mode: RemovalMode, quality: ObjectRemovalQuality): string {
+  switch (quality) {
+    case "lama":
+      return mode === "mask"
+        ? "Paint covers the object. Fast mode removes it with LaMa and stitches the repair back at full resolution."
+        : "Name the object. ComfyUI finds it with GroundingDINO and SAM, then LaMa removes it at full resolution.";
+    case "flux_fill":
+      return mode === "mask"
+        ? "Paint covers the object. High Quality fills that area with FLUX and stitches it back at full resolution."
+        : "Name the object. ComfyUI finds it with GroundingDINO and SAM, then FLUX Fill rebuilds the background at full resolution.";
+    default: {
+      const exhaustive: never = quality;
+      return exhaustive;
+    }
+  }
+}
 
 function canvasHasInk(canvas: HTMLCanvasElement): boolean {
   const ctx = canvas.getContext("2d");
@@ -101,6 +153,8 @@ export function ObjectRemovalSession({
   const aliveRef = useRef(true);
 
   const [mode, setMode] = useState<RemovalMode>("mask");
+  const [quality, setQuality] = useState<ObjectRemovalQuality>("lama");
+  const [fillPrompt, setFillPrompt] = useState(DEFAULT_FLUX_FILL_PROMPT);
   const [brushMode, setBrushMode] = useState<BrushMode>("brush");
   const [brushSize, setBrushSize] = useState(40);
   const [prompt, setPrompt] = useState("");
@@ -342,7 +396,7 @@ export function ObjectRemovalSession({
 
     setIsBusy(true);
     setError(null);
-    setMessage(mode === "mask" ? "Removing the painted area…" : "Finding that object and removing it…");
+    setMessage(removalStatus(mode, quality));
     setIsComparing(false);
     const previousPreview = previewId;
     const previousUrl = previewUrl;
@@ -353,7 +407,9 @@ export function ObjectRemovalSession({
     try {
       const form = new FormData();
       form.set("mode", mode);
+      form.set("quality", quality);
       form.set("prompt", prompt.trim());
+      form.set("fillPrompt", quality === "flux_fill" ? fillPrompt.trim() : "");
       form.set("filename", filename || "photo.jpg");
       form.set("taskId", taskId);
       form.set("localFolderName", localFolderName);
@@ -552,7 +608,26 @@ export function ObjectRemovalSession({
       <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
         Object Removal
       </p>
-      <div className="grid grid-cols-2 gap-2">
+      <div className="grid gap-2">
+        <button
+          type="button"
+          aria-pressed={quality === "lama"}
+          onClick={() => setQuality("lama")}
+          className={quality === "lama" ? choiceSelected : choiceIdle}
+        >
+          Fast (Clean)
+        </button>
+        <button
+          type="button"
+          aria-pressed={quality === "flux_fill"}
+          onClick={() => setQuality("flux_fill")}
+          className={quality === "flux_fill" ? choiceSelected : choiceIdle}
+        >
+          High Quality (FLUX Fill)
+        </button>
+      </div>
+      <p className="mt-2 text-[11px] text-zinc-500 dark:text-zinc-400">{qualityHint(quality)}</p>
+      <div className="mt-3 grid grid-cols-2 gap-2">
         <button
           type="button"
           aria-pressed={mode === "mask"}
@@ -612,27 +687,45 @@ export function ObjectRemovalSession({
           </div>
         </div>
       ) : null}
-      <label className="mt-3 block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-        {mode === "prompt" ? "What to remove" : "Optional note"}
-        <textarea
-          value={prompt}
-          onChange={(event) => setPrompt(event.target.value)}
-          placeholder={mode === "prompt" ? "cars, trash bin, power line" : "Optional, for example cars"}
-          className="mt-1 h-24 w-full resize-y rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-        />
-      </label>
-      <div className="mt-2 flex flex-wrap gap-1.5">
-        {PROMPT_PRESETS.map((preset) => (
-          <button
-            key={preset}
-            type="button"
-            onClick={() => setPrompt(preset)}
-            className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-[11px] font-medium text-zinc-700 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            {preset}
-          </button>
-        ))}
-      </div>
+      {mode === "prompt" ? (
+        <>
+          <label className="mt-3 block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+            What to remove
+            <textarea
+              value={prompt}
+              onChange={(event) => setPrompt(event.target.value)}
+              placeholder="cars, trash bin, power line"
+              className="mt-1 h-24 w-full resize-y rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+            />
+          </label>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {PROMPT_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setPrompt(preset)}
+                className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-[11px] font-medium text-zinc-700 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+        </>
+      ) : null}
+      {quality === "flux_fill" ? (
+        <label className="mt-3 block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+          Background
+          <textarea
+            value={fillPrompt}
+            onChange={(event) => setFillPrompt(event.target.value)}
+            placeholder={DEFAULT_FLUX_FILL_PROMPT}
+            className="mt-1 h-24 w-full resize-y rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+          />
+          <span className="mt-1 block text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
+            Describes the replacement. Clear it to use a neutral photographic fill.
+          </span>
+        </label>
+      ) : null}
       <button
         type="button"
         onClick={() => void generate()}
@@ -641,11 +734,7 @@ export function ObjectRemovalSession({
       >
         {isBusy ? "Generating preview…" : "Generate preview"}
       </button>
-      <p className="mt-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-        {mode === "mask"
-          ? "Paint covers the object. ComfyUI inpaints that mask. Text removal uses GroundingDINO and SAM on your ComfyUI server."
-          : "Name the object. ComfyUI segments it with GroundingDINO and SAM, then inpaints the mask."}
-      </p>
+      <p className="mt-2 text-[11px] text-zinc-500 dark:text-zinc-400">{removalHelp(mode, quality)}</p>
       {message ? <p className="mt-2 text-xs text-emerald-600 dark:text-emerald-400">{message}</p> : null}
       {error ? <p className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p> : null}
     </div>
