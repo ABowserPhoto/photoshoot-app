@@ -6,20 +6,8 @@ import { cookies } from "next/headers";
 
 import { getAuthRole } from "@/lib/server/getAuthRole";
 import { MAX_DURATION_SECONDS } from "@/lib/parseDuration";
-
-const KANBAN_COMPLETION_STATUSES = new Set(["edited", "send email", "invoice sent", "completed"]);
-
-/**
- * DB statuses that count as "actively editing" for timer purposes.
- * "Editing" = manually dragged to the editing column.
- * "Processing" = background worker claimed the task for HDR/Comfy merging.
- * Both render in the same "editing" Kanban column.
- */
-const EDITING_LIKE_STATUSES = new Set(["editing", "processing"]);
-
-function isEditingLikeStatus(status: string): boolean {
-  return EDITING_LIKE_STATUSES.has(status.trim().toLowerCase());
-}
+import { applyWorkflowShootStatusUpdate } from "@/lib/server/workflowShootStatusUpdate";
+import { isKanbanCompletionStatus } from "@/lib/workflowShootStatus";
 
 function serviceSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
@@ -64,11 +52,6 @@ async function getSessionUserId(): Promise<string | null> {
   return user?.id ?? null;
 }
 
-function isKanbanCompletionStatus(status: string): boolean {
-  const normalized = status.trim().toLowerCase();
-  return KANBAN_COMPLETION_STATUSES.has(normalized) || normalized === "send-email";
-}
-
 /**
  * Central status-update action.
  *
@@ -110,83 +93,14 @@ export async function updateTaskStatus(
     return { ok: false, error: "Missing status." };
   }
 
-  let payload: Record<string, unknown> = {
-    status,
-    ...(extra ?? {}),
-  };
-
-  if (isKanbanCompletionStatus(status)) {
-    const editorId = await getSessionUserId();
-    if (editorId) {
-      payload = { ...payload, editor_id: editorId };
-    }
-  }
-
-  const normalizedStatus = status.trim().toLowerCase();
-  if (normalizedStatus === "completed" && payload.completed_at == null) {
-    payload.completed_at = new Date().toISOString();
-  }
-
-  // ── Auto-timer management ──────────────────────────────────────────────────
-  // Always stamp/accumulate when entering or leaving editing-like statuses.
-  // Callers may pass explicit timer fields; a null/empty `editing_started_at`
-  // on enter must NOT skip the start (that used to disable auto-start).
-  const extraStartedRaw = extra && "editing_started_at" in extra ? extra.editing_started_at : undefined;
-  const extraStarted =
-    typeof extraStartedRaw === "string" && extraStartedRaw.trim() ? extraStartedRaw.trim() : null;
-
-  const { data: currentTask } = await sb
-    .from("tasks")
-    .select("status, editing_started_at, total_editing_seconds")
-    .eq("id", id)
-    .maybeSingle();
-
-  const currentStatus = typeof currentTask?.status === "string" ? currentTask.status : "";
-  const enteringEditing = isEditingLikeStatus(status) && !isEditingLikeStatus(currentStatus);
-  const leavingEditing = !isEditingLikeStatus(status) && isEditingLikeStatus(currentStatus);
-
-  if (enteringEditing) {
-    const alreadyRunning =
-      extraStarted ||
-      (typeof currentTask?.editing_started_at === "string" && currentTask.editing_started_at.trim());
-    payload.editing_started_at = alreadyRunning || new Date().toISOString();
-    if (payload.total_editing_seconds == null) {
-      payload.total_editing_seconds = Number(currentTask?.total_editing_seconds ?? 0);
-    }
-  } else if (leavingEditing) {
-    const startedAt =
-      extraStarted ||
-      (typeof currentTask?.editing_started_at === "string" ? currentTask.editing_started_at : null);
-    const startedAtMs = startedAt ? new Date(startedAt).getTime() : NaN;
-    const elapsed =
-      !Number.isNaN(startedAtMs) ? Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)) : 0;
-    const prevTotal = Number(
-      extra && typeof extra.total_editing_seconds === "number"
-        ? extra.total_editing_seconds
-        : (currentTask?.total_editing_seconds ?? 0)
-    );
-    // If the caller already added elapsed into total_editing_seconds, don't double-count.
-    const callerAlreadyAccumulated = extra != null && "total_editing_seconds" in extra && extraStartedRaw === null;
-    payload.editing_started_at = null;
-    payload.total_editing_seconds = callerAlreadyAccumulated ? prevTotal : prevTotal + elapsed;
-  }
-  // ── End auto-timer ─────────────────────────────────────────────────────────
-
-  try {
-    const { error } = await sb.from("tasks").update(payload).eq("id", id);
-    if (error) {
-      console.error("[updateTaskStatus]", error);
-      return { ok: false, error: error.message };
-    }
-
-    return { ok: true };
-  } catch (error) {
-    console.error("[updateTaskStatus]", error);
-    return {
-      ok: false,
-      error: error instanceof Error ? error.message : "Failed to update task status.",
-    };
-  }
+  const editorId = isKanbanCompletionStatus(status) ? await getSessionUserId() : null;
+  return applyWorkflowShootStatusUpdate({
+    supabase: sb,
+    taskId: id,
+    newStatus: status,
+    extra,
+    editorId,
+  });
 }
 
 /**

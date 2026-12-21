@@ -8,7 +8,14 @@ const allowedDevOrigins =
 
 const nextConfig: NextConfig = {
   output: "standalone",
-  serverExternalPackages: ["sharp", "exifreader", "pdf-parse", "pdfjs-dist", "@napi-rs/canvas"],
+  serverExternalPackages: [
+    "sharp",
+    "exifreader",
+    "pdf-parse",
+    "pdfjs-dist",
+    "@napi-rs/canvas",
+    "@modelcontextprotocol/sdk",
+  ],
   typescript: {
     ignoreBuildErrors: true,
   },

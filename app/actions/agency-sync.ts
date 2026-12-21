@@ -4,16 +4,7 @@ import { revalidatePath } from "next/cache";
 import { createClient } from "@supabase/supabase-js";
 
 import { getAuthRole } from "@/lib/server/getAuthRole";
-
-function createPhotoshootReviewSubtasksJson(): Array<{ title: string; completed: boolean }> {
-  return [
-    { title: "Review", completed: false },
-    { title: "Editing", completed: false },
-    { title: "Edited", completed: false },
-    { title: "Send Email", completed: false },
-    { title: "Completed", completed: false },
-  ];
-}
+import { syncKanbanPhotoshootStatusCore } from "@/lib/server/kanbanPlannerSync";
 
 function serviceSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
@@ -26,9 +17,7 @@ function serviceSupabase() {
   return createClient(url, key, { auth: { persistSession: false } });
 }
 
-const KANBAN_READY_FOR_REVIEW = "Ready for Review";
 const KANBAN_EDITING = "Editing";
-const KANBAN_COMPLETED = "Completed";
 
 export type SyncResult = { ok: true } | { ok: false; error: string };
 
@@ -50,70 +39,9 @@ export async function syncKanbanPhotoshootStatus(input: {
     return { ok: false, error: "Database is not configured." };
   }
 
-  const { photoshootId, newStatusLabel, photoshootDisplayName } = input;
-  const id = photoshootId.trim();
-  if (!id) {
-    return { ok: false, error: "Missing photoshoot id." };
-  }
-
-  if (newStatusLabel === KANBAN_READY_FOR_REVIEW) {
-    const { data: existing, error: selErr } = await supabase
-      .from("studio_tasks")
-      .select("id")
-      .eq("photoshoot_id", id)
-      .maybeSingle();
-
-    if (selErr) {
-      console.error("[agency-sync] studio_tasks select", selErr);
-      return { ok: false, error: selErr.message };
-    }
-
-    if (!existing) {
-      const name = photoshootDisplayName.trim() || "Photoshoot";
-      const title = `Review Photoshoot: ${name}`;
-      const subtasks = createPhotoshootReviewSubtasksJson();
-
-      const { error: insErr } = await supabase.from("studio_tasks").insert({
-        title,
-        description: "",
-        status: "planning",
-        photoshoot_id: id,
-        is_auto_generated: true,
-        label: "Photoshoot",
-        file_path: null,
-        elapsed_seconds: 0,
-        started_at: null,
-        total_time_label: null,
-        completed_at: null,
-        due_date: null,
-        recurring_type: "none",
-        subtasks,
-        assigned_users: [],
-        assigned_to: null,
-        order_index: 999999,
-      });
-
-      if (insErr) {
-        console.error("[agency-sync] studio_tasks insert", insErr);
-        return { ok: false, error: insErr.message };
-      }
-    }
-  }
-
-  if (newStatusLabel === KANBAN_COMPLETED) {
-    const nowIso = new Date().toISOString();
-    const { error: upErr } = await supabase
-      .from("studio_tasks")
-      .update({
-        status: "completed",
-        completed_at: nowIso,
-      })
-      .eq("photoshoot_id", id);
-
-    if (upErr) {
-      console.error("[agency-sync] studio_tasks complete from kanban", upErr);
-      return { ok: false, error: upErr.message };
-    }
+  const result = await syncKanbanPhotoshootStatusCore(supabase, input);
+  if (!result.ok) {
+    return result;
   }
 
   revalidatePath("/planner");
