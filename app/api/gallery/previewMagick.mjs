@@ -7,14 +7,15 @@ export const execFileAsync = promisify(execFile);
 export const PREVIEW_JPEG_QUALITY = 60;
 
 /** Opacity applied only to the watermark layer's alpha channel (never the base photo). */
-export const WATERMARK_OPACITY = 0.34;
+export const WATERMARK_OPACITY = 0.4;
 
 /**
- * Drop semi-opaque fill in the tile sheet while keeping logo ink.
- * The watermark PNG uses near-white RGB with mid-range alpha in tile gaps; those
- * pixels create the washed-out haze when composited. Logo strokes sit above this.
+ * watermark 3@2x.png is an opaque presentation sheet: logo ink sits on gray and
+ * near-black bands so both light and dark marks stay visible in the source file.
+ * Knock those bands out before compositing so only the marks overlay the photo.
  */
-const WATERMARK_ALPHA_INK_THRESHOLD = "70%";
+const WATERMARK_SHEET_BACKGROUND_FUZZ = "6%";
+const WATERMARK_SHEET_BACKGROUNDS = ["rgb(178,177,177)", "rgb(35,31,32)", "rgb(201,200,200)"];
 
 /** Shoot types that keep landscape gallery tiles / preview framing. */
 export function isLandscapePhotoshootType(photoshootType) {
@@ -72,6 +73,7 @@ async function probePreviewDimensions(sourceFilePath, photoshootType) {
  * Guarantees:
  * - Base photo stays at full opacity (no alpha/opacity ops on the primary buffer).
  * - Opacity is applied only to the watermark buffer before a single Over composite.
+ * - Presentation-sheet gray/black bands are knocked out so only logo ink remains.
  * - Watermark is contain-fitted once (no crop / no tile loop / no white extent fill).
  *
  * Always runs -auto-orient so EXIF Orientation (or orientation baked into the source
@@ -109,19 +111,15 @@ export async function buildWatermarkedPreviewFile({
       "none",
       "-alpha",
       "set",
-      // Remove mid-alpha white/gray tile-fill (haze); keep high-alpha logo ink.
-      "(",
-      "+clone",
-      "-alpha",
-      "extract",
-      "-threshold",
-      WATERMARK_ALPHA_INK_THRESHOLD,
-      ")",
-      "-alpha",
-      "off",
-      "-compose",
-      "copyopacity",
-      "-composite",
+      // Remove opaque gray/black presentation bands; keep white, red, and gray logo ink.
+      "-fuzz",
+      WATERMARK_SHEET_BACKGROUND_FUZZ,
+      "-transparent",
+      WATERMARK_SHEET_BACKGROUNDS[0],
+      "-transparent",
+      WATERMARK_SHEET_BACKGROUNDS[1],
+      "-transparent",
+      WATERMARK_SHEET_BACKGROUNDS[2],
       // Contain-fit once inside the resized base (no ^ crop) — full watermark visible.
       "-resize",
       `${width}x${height}`,
