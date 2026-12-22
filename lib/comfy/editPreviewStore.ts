@@ -23,6 +23,7 @@ export type StoredEditPreview = {
   bytes: Buffer;
   meta: EditPreviewMeta;
   previewUrl: string;
+  downloadUrl: string;
 };
 
 function assertPreviewId(id: string): string {
@@ -49,6 +50,33 @@ function localImagePath(id: string): string {
 
 function localMetaPath(id: string): string {
   return path.join(localPreviewDir(), `${id}.json`);
+}
+
+function sameOriginPreviewUrl(id: string): string {
+  return `/api/comfy/preview?id=${encodeURIComponent(id)}`;
+}
+
+async function signedUrls(
+  bucket: string,
+  imagePath: string,
+  downloadName: string
+): Promise<{ previewUrl: string; downloadUrl: string } | null> {
+  const supabase = createServiceRoleClient();
+  if (!supabase) {
+    return null;
+  }
+  const [inline, download] = await Promise.all([
+    supabase.storage.from(bucket).createSignedUrl(imagePath, 60 * 60),
+    supabase.storage.from(bucket).createSignedUrl(imagePath, 60 * 60, {
+      download: downloadName || true,
+    }),
+  ]);
+  const previewUrl = inline.data?.signedUrl?.trim() ?? "";
+  const downloadUrl = download.data?.signedUrl?.trim() || previewUrl;
+  if (!previewUrl) {
+    return null;
+  }
+  return { previewUrl, downloadUrl };
 }
 
 function writeLocal(id: string, bytes: Buffer, meta: EditPreviewMeta): void {
@@ -83,11 +111,13 @@ export async function storeEditPreview(
   const supabase = createServiceRoleClient();
   if (!supabase) {
     writeLocal(previewId, bytes, meta);
+    const previewUrl = sameOriginPreviewUrl(previewId);
     return {
       id: previewId,
       bytes,
       meta,
-      previewUrl: `/api/comfy/preview?id=${encodeURIComponent(previewId)}`,
+      previewUrl,
+      downloadUrl: previewUrl,
     };
   }
 
@@ -109,20 +139,28 @@ export async function storeEditPreview(
     await supabase.storage.from(bucket).remove([imagePath]);
     throw new Error("The preview could not be stored. The original photo was not changed.");
   }
-  const signed = await supabase.storage.from(bucket).createSignedUrl(imagePath, 60 * 60);
-  const previewUrl = signed.data?.signedUrl?.trim() || `/api/comfy/preview?id=${encodeURIComponent(previewId)}`;
-  return { id: previewId, bytes, meta, previewUrl };
+  const signed = await signedUrls(bucket, imagePath, meta.filename);
+  const previewUrl = signed?.previewUrl || sameOriginPreviewUrl(previewId);
+  return {
+    id: previewId,
+    bytes,
+    meta,
+    previewUrl,
+    downloadUrl: signed?.downloadUrl || previewUrl,
+  };
 }
 
 export async function readEditPreview(id: string): Promise<StoredEditPreview | null> {
   const previewId = assertPreviewId(id);
   const local = readLocal(previewId);
   if (local) {
+    const previewUrl = sameOriginPreviewUrl(previewId);
     return {
       id: previewId,
       bytes: local.bytes,
       meta: local.meta,
-      previewUrl: `/api/comfy/preview?id=${encodeURIComponent(previewId)}`,
+      previewUrl,
+      downloadUrl: previewUrl,
     };
   }
 
@@ -142,12 +180,14 @@ export async function readEditPreview(id: string): Promise<StoredEditPreview | n
   }
   const meta = JSON.parse(await metaResult.data.text()) as EditPreviewMeta;
   const bytes = Buffer.from(await imageResult.data.arrayBuffer());
-  const signed = await supabase.storage.from(bucket).createSignedUrl(imagePath, 60 * 60);
+  const signed = await signedUrls(bucket, imagePath, meta.filename);
+  const previewUrl = signed?.previewUrl || sameOriginPreviewUrl(previewId);
   return {
     id: previewId,
     bytes,
     meta,
-    previewUrl: signed.data?.signedUrl ?? `/api/comfy/preview?id=${encodeURIComponent(previewId)}`,
+    previewUrl,
+    downloadUrl: signed?.downloadUrl || previewUrl,
   };
 }
 

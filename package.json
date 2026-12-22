@@ -10,6 +10,7 @@
     "lint": "eslint",
     "test": "node --experimental-strip-types --import ./lib/registerTestAlias.mjs --test lib/*.test.ts",
     "worker": "node ./scripts/processing-worker.mjs",
+    "comfy-auth-proxy": "node ./scripts/comfy-auth-proxy.mjs",
     "dev:electron": "wait-on http://localhost:3000 && electron .",
     "electron-dev": "concurrently \"npm run dev\" \"wait-on http://localhost:3000 && electron .\"",
     "dev:desktop": "concurrently \"npm run dev\" \"npm run dev:electron\"",

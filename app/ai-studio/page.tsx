@@ -77,6 +77,13 @@ function isRenderableImageSource(value: string | null | undefined): value is str
   return trimmed.length > 0 && trimmed !== "null" && trimmed !== "undefined";
 }
 
+function cacheBustedPreview(url: string): string {
+  if (/^https?:\/\//i.test(url)) {
+    return url;
+  }
+  return `${url}${url.includes("?") ? "&" : "?"}t=${Date.now()}`;
+}
+
 async function uploadBlobToComfy(blob: Blob, filename: string): Promise<string> {
   if (!blob.size) {
     throw new Error("The image file is empty.");
@@ -255,6 +262,8 @@ function AiStudioPageContent() {
   const [currentFilename, setCurrentFilename] = useState(filename);
   const [originalImage, setOriginalImage] = useState<string | null>(photoUrl || null);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [previewDownloadUrl, setPreviewDownloadUrl] = useState<string | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
   const [previewMediaType, setPreviewMediaType] = useState<"image" | "video">("image");
   const [genWidth, setGenWidth] = useState(DEFAULT_TEXT2IMAGE_WIDTH);
   const [genHeight, setGenHeight] = useState(DEFAULT_TEXT2IMAGE_HEIGHT);
@@ -334,6 +343,8 @@ function AiStudioPageContent() {
     setSavedPhotoUrl(null);
     setOriginalImage(photoUrl || null);
     setPreviewImage(null);
+    setPreviewDownloadUrl(null);
+    setPreviewId(null);
     setPreviewMediaType("image");
     setIsComparing(false);
     try {
@@ -519,6 +530,8 @@ function AiStudioPageContent() {
     setCurrentFilename(file.name);
     setSavedPhotoUrl(null);
     setPreviewImage(null);
+    setPreviewDownloadUrl(null);
+    setPreviewId(null);
     setPreviewMediaType("image");
     setIsComparing(false);
     setGenerationMessage(null);
@@ -538,6 +551,29 @@ function AiStudioPageContent() {
     setReferenceImages((prev) => prev.filter((_, index) => index !== indexToRemove));
   };
 
+  const applyCompletedPreview = (payload: {
+    previewUrl?: string;
+    downloadUrl?: string;
+    previewId?: string | null;
+    mediaType?: "image" | "video";
+    contentType?: string;
+    type?: "image" | "video";
+  }) => {
+    const previewUrl = payload.previewUrl?.trim() ?? "";
+    if (!previewUrl) {
+      return;
+    }
+    const mediaType =
+      payload.mediaType === "video" || payload.type === "video" || payload.contentType?.startsWith("video/")
+        ? "video"
+        : "image";
+    setPreviewImage(cacheBustedPreview(previewUrl));
+    setPreviewDownloadUrl(payload.downloadUrl?.trim() || previewUrl);
+    setPreviewId(payload.previewId?.trim() || null);
+    setPreviewMediaType(mediaType);
+    setIsComparing(false);
+  };
+
   const clearStatusPolling = () => {
     if (pollingIntervalRef.current) {
       clearInterval(pollingIntervalRef.current);
@@ -547,6 +583,80 @@ function AiStudioPageContent() {
       clearTimeout(pollingTimeoutRef.current);
       pollingTimeoutRef.current = null;
     }
+  };
+
+  const startStatusPolling = (promptId: string, timeoutMs: number) => {
+    clearStatusPolling();
+    let pollingBusy = false;
+    const pollStatus = async () => {
+      if (pollingBusy) {
+        return;
+      }
+      pollingBusy = true;
+      try {
+        const params = new URLSearchParams({ prompt_id: promptId });
+        if (effectiveFilename.trim()) {
+          params.set("filename", effectiveFilename.trim());
+        }
+        if (taskIdForRequest) {
+          params.set("taskId", taskIdForRequest);
+        }
+        if (storagePathParam) {
+          params.set("storagePath", storagePathParam);
+        }
+        if (localFolderNameParam) {
+          params.set("localFolderName", localFolderNameParam);
+        }
+        const statusResponse = await fetch(`/api/comfy/status?${params.toString()}`, { cache: "no-store" });
+        const statusPayload = (await statusResponse.json().catch(() => null)) as
+          | {
+              status?: "processing" | "completed";
+              previewUrl?: string;
+              downloadUrl?: string;
+              previewId?: string | null;
+              mediaType?: "image" | "video";
+              contentType?: string;
+              error?: string;
+            }
+          | null;
+
+        if (!statusResponse.ok) {
+          clearStatusPolling();
+          setIsGenerating(false);
+          setGenerationError(statusPayload?.error || `Polling failed (${statusResponse.status}).`);
+          return;
+        }
+
+        if (statusPayload?.status === "completed" && statusPayload.previewUrl) {
+          clearStatusPolling();
+          setIsGenerating(false);
+          applyCompletedPreview(statusPayload);
+          setGenerationMessage(
+            statusPayload.mediaType === "video" ? "Video generated successfully." : "Preview generated successfully."
+          );
+        }
+      } catch {
+        clearStatusPolling();
+        setIsGenerating(false);
+        setGenerationError("Network error while polling ComfyUI status.");
+      } finally {
+        pollingBusy = false;
+      }
+    };
+
+    pollingIntervalRef.current = setInterval(() => {
+      void pollStatus();
+    }, 2500);
+    pollingTimeoutRef.current = setTimeout(() => {
+      clearStatusPolling();
+      setIsGenerating(false);
+      setGenerationError(
+        timeoutMs > 180000
+          ? "Video generation timed out after 10 minutes."
+          : "Preview generation timed out after 3 minutes."
+      );
+    }, timeoutMs);
+    void pollStatus();
   };
 
   const handleGeneratePreview = async () => {
@@ -587,10 +697,13 @@ function AiStudioPageContent() {
           : "Generating video... This may take several minutes."
       );
       setPreviewImage(null);
+      setPreviewDownloadUrl(null);
+      setPreviewId(null);
       setPreviewMediaType("image");
       setIsComparing(false);
       clearStatusPolling();
 
+      let keepGenerating = false;
       try {
         const mode = isTextToPhotoTool
           ? "text2image"
@@ -599,7 +712,7 @@ function AiStudioPageContent() {
             : "image2video";
         const sourceUrl = isRenderableImageSource(originalImage) ? originalImage : "";
         const comfyImageName = isImageToVideoTool
-          ? await uploadSourceImageToComfy(sourceUrl, "upload_image.png")
+          ? await uploadSourceImageToComfy(sourceUrl, uploadedFilename || effectiveFilename || "upload_image.png")
           : "";
         const response = await fetch("/api/ai-generate", {
           method: "POST",
@@ -619,21 +732,45 @@ function AiStudioPageContent() {
         const payload = (await response.json().catch(() => null)) as
           | {
               success?: boolean;
+              pending?: boolean;
+              promptId?: string;
               mediaUrl?: string;
+              downloadUrl?: string;
+              previewId?: string | null;
               type?: "image" | "video";
               error?: string;
             }
           | null;
 
-        if (!response.ok || !payload?.success || !payload.mediaUrl) {
+        if (!response.ok || !payload?.success) {
           setGenerationError(payload?.error || `Generation failed (${response.status}).`);
           setGenerationMessage(null);
           return;
         }
 
-        const mediaUrl = `${payload.mediaUrl}${payload.mediaUrl.includes("?") ? "&" : "?"}t=${Date.now()}`;
-        setPreviewImage(mediaUrl);
-        setPreviewMediaType(payload.type === "video" ? "video" : "image");
+        if (payload.pending && payload.promptId) {
+          keepGenerating = true;
+          setGenerationMessage(
+            payload.type === "video"
+              ? "Generating video... This may take several minutes."
+              : "Generating photo... Please wait."
+          );
+          startStatusPolling(payload.promptId, payload.type === "video" ? 600_000 : 180_000);
+          return;
+        }
+
+        if (!payload.mediaUrl) {
+          setGenerationError(payload.error || `Generation failed (${response.status}).`);
+          setGenerationMessage(null);
+          return;
+        }
+
+        applyCompletedPreview({
+          previewUrl: payload.mediaUrl,
+          downloadUrl: payload.downloadUrl,
+          previewId: payload.previewId,
+          type: payload.type,
+        });
         setGenerationMessage(
           payload.type === "video" ? "Video generated successfully." : "Photo generated successfully."
         );
@@ -642,7 +779,9 @@ function AiStudioPageContent() {
         setGenerationError(message);
         setGenerationMessage(null);
       } finally {
-        setIsGenerating(false);
+        if (!keepGenerating) {
+          setIsGenerating(false);
+        }
       }
       return;
     }
@@ -663,6 +802,8 @@ function AiStudioPageContent() {
     setGenerationError(null);
     setGenerationMessage(null);
     setPreviewImage(null);
+    setPreviewDownloadUrl(null);
+    setPreviewId(null);
     setPreviewMediaType("image");
     setIsComparing(false);
     clearStatusPolling();
@@ -724,61 +865,7 @@ function AiStudioPageContent() {
         return;
       }
       setGenerationMessage(`${activeToolLabel} preview queued (prompt ${promptId}).`);
-
-      let pollingBusy = false;
-      const pollStatus = async () => {
-        if (pollingBusy) {
-          return;
-        }
-        pollingBusy = true;
-        try {
-          const statusResponse = await fetch(`/api/comfy/status?prompt_id=${encodeURIComponent(promptId)}`, {
-            cache: "no-store",
-          });
-          const statusPayload = (await statusResponse.json().catch(() => null)) as
-            | {
-                status?: "processing" | "completed";
-                previewUrl?: string;
-                error?: string;
-              }
-            | null;
-
-          if (!statusResponse.ok) {
-            clearStatusPolling();
-            setIsGenerating(false);
-            setGenerationError(statusPayload?.error || `Polling failed (${statusResponse.status}).`);
-            return;
-          }
-
-          if (statusPayload?.status === "completed" && statusPayload.previewUrl) {
-            clearStatusPolling();
-            setIsGenerating(false);
-            setPreviewImage(
-              `${statusPayload.previewUrl}${statusPayload.previewUrl.includes("?") ? "&" : "?"}t=${Date.now()}`
-            );
-            setPreviewMediaType("image");
-            setIsComparing(false);
-            setGenerationMessage("Preview generated successfully.");
-          }
-        } catch {
-          clearStatusPolling();
-          setIsGenerating(false);
-          setGenerationError("Network error while polling ComfyUI status.");
-        } finally {
-          pollingBusy = false;
-        }
-      };
-
-      pollingIntervalRef.current = setInterval(() => {
-        void pollStatus();
-      }, 2500);
-      pollingTimeoutRef.current = setTimeout(() => {
-        clearStatusPolling();
-        setIsGenerating(false);
-        setGenerationError("Preview generation timed out after 3 minutes.");
-      }, 180000);
-
-      void pollStatus();
+      startStatusPolling(promptId, 180000);
     } catch (error) {
       const message = error instanceof Error ? error.message : `Failed to generate the ${activeToolLabel} preview.`;
       setGenerationError(message);
@@ -797,6 +884,8 @@ function AiStudioPageContent() {
     setSavedPhotoUrl(null);
     setCurrentFilename("");
     setPreviewImage(null);
+    setPreviewDownloadUrl(null);
+    setPreviewId(null);
     setPreviewMediaType("image");
     setIsComparing(false);
     try {
@@ -828,8 +917,11 @@ function AiStudioPageContent() {
         body: JSON.stringify({
           originalFilename: currentFilename || null,
           previewUrl: previewImage,
+          previewId,
           taskId: taskIdForRequest,
           task_id: taskIdForRequest,
+          storagePath: storagePathParam,
+          localFolderName: localFolderNameParam,
         }),
       });
       const payload = (await response.json().catch(() => null)) as
@@ -865,6 +957,8 @@ function AiStudioPageContent() {
       // ignore
     }
     setPreviewImage(null);
+    setPreviewDownloadUrl(null);
+    setPreviewId(null);
     setPreviewMediaType("image");
     setSendToBoardSuccess(false);
     setIsComparing(false);
@@ -989,6 +1083,7 @@ function AiStudioPageContent() {
                     muted
                     playsInline
                     controls
+                    preload="metadata"
                     className="max-h-[66vh] w-auto max-w-full rounded-lg object-contain shadow-lg shadow-black/20"
                   />
                 ) : (
@@ -1053,6 +1148,13 @@ function AiStudioPageContent() {
                 >
                   Clear Image
                 </button>
+                <a
+                  href={previewDownloadUrl || previewImage}
+                  download
+                  className="inline-flex h-10 shrink-0 items-center justify-center rounded-lg border border-zinc-300 bg-white px-4 text-sm font-semibold text-zinc-800 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  Download
+                </a>
                 <button
                   type="button"
                   disabled={isSaving || previewMediaType === "video"}
@@ -1137,9 +1239,15 @@ function AiStudioPageContent() {
                   )}
                 </>
               ) : isImageToVideoTool ? (
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Image to Video animates the currently loaded source image using Wan 2.1.
-                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Image to Video animates the currently loaded source image using Wan 2.1.
+                  </p>
+                  <label className="inline-flex cursor-pointer items-center justify-center rounded-md border border-zinc-300 bg-white px-2 py-1 text-[11px] font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800">
+                    {effectivePhotoUrl ? "Replace Image" : "Choose Image"}
+                    <input type="file" accept="image/*" onChange={handleUploadImage} className="hidden" />
+                  </label>
+                </div>
               ) : null}
             </div>
             <div className="mt-3 flex items-center justify-end gap-2">

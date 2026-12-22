@@ -5,15 +5,14 @@ import { NextResponse } from "next/server";
 
 import { readComfyUploadFilename } from "@/lib/comfy/comfyImageName";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
+import { stageComfyInputFile } from "@/lib/comfy/stageComfyInput";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
 import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const COMFY_BASE_URL = resolveComfyBaseUrl();
-const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
-const COMFY_INPUT_DIR = process.env.COMFYUI_INPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "input");
+export const maxDuration = 60;
 
 type WorkflowNode = {
   inputs?: Record<string, unknown>;
@@ -28,6 +27,11 @@ function loadRelightWorkflowTemplate(): Record<string, WorkflowNode> {
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const formData = await request.formData();
     const filenameEntry = formData.get("filename");
@@ -46,10 +50,8 @@ export async function POST(request: Request) {
     if (!comfyInputFilename) {
       const sourceImagePath = resolveSourceImagePath(filename, taskId);
       const sourceExt = path.extname(sourceImagePath).toLowerCase() || ".jpg";
-      comfyInputFilename = `temp_relight_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
-      const comfyInputDirResolved = path.resolve(COMFY_INPUT_DIR);
-      fs.mkdirSync(comfyInputDirResolved, { recursive: true });
-      fs.copyFileSync(sourceImagePath, path.join(comfyInputDirResolved, comfyInputFilename));
+      const stagedName = `temp_relight_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
+      comfyInputFilename = await stageComfyInputFile(sourceImagePath, stagedName);
     }
 
     const workflow = loadRelightWorkflowTemplate();
@@ -68,7 +70,7 @@ export async function POST(request: Request) {
     samplerNode.inputs.seed = Math.floor(Math.random() * 1_000_000_000_000_000);
 
     const response = await fetchWithTimeout(
-      `${COMFY_BASE_URL.replace(/\/$/, "")}/prompt`,
+      `${resolveComfyBaseUrl()}/prompt`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },

@@ -1,60 +1,40 @@
-import fs from "node:fs";
-import path from "node:path";
 import { NextResponse } from "next/server";
-import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
+
+import {
+  deliverComfyOutput,
+  findHistoryMedia,
+  isComfyNotReady,
+  type ComfyHistoryEntry,
+} from "@/lib/comfy/deliverComfyOutput";
+import type { EditPreviewSource } from "@/lib/comfy/editPreviewStore";
 import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
+import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
-const COMFY_BASE_URL = resolveComfyBaseUrl();
-const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
-const COMFY_OUTPUT_DIR = process.env.COMFYUI_OUTPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "output");
-
-type ComfyOutputImage = {
-  filename?: string;
-  subfolder?: string;
-  type?: string;
-};
-
-type ComfyOutputNode = {
-  images?: ComfyOutputImage[];
-  gifs?: ComfyOutputImage[];
-};
-
-type ComfyHistoryEntry = {
-  outputs?: Record<string, ComfyOutputNode>;
-};
-
-function findOutputImage(entry: ComfyHistoryEntry): ComfyOutputImage | null {
-  const outputs = entry.outputs ?? {};
-  for (const node of Object.values(outputs)) {
-    const imageCandidate = node.images?.find((item) => Boolean(item?.filename));
-    if (imageCandidate?.filename) {
-      return imageCandidate;
-    }
-    const gifCandidate = node.gifs?.find((item) => Boolean(item?.filename));
-    if (gifCandidate?.filename) {
-      return gifCandidate;
-    }
-  }
-  return null;
+function queryValue(searchParams: URLSearchParams, key: string): string {
+  const value = searchParams.get(key);
+  return typeof value === "string" ? value.trim() : "";
 }
 
 export async function GET(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const { searchParams } = new URL(request.url);
-    const promptId = searchParams.get("prompt_id")?.trim() ?? "";
+    const promptId = queryValue(searchParams, "prompt_id");
     if (!promptId) {
       return NextResponse.json({ error: "prompt_id is required." }, { status: 400 });
     }
 
-    const historyUrl = `${COMFY_BASE_URL.replace(/\/$/, "")}/history/${encodeURIComponent(promptId)}`;
-    const historyResponse = await fetchWithTimeout(
-      historyUrl,
-      { cache: "no-store" },
-      15_000
-    );
+    const historyUrl = `${resolveComfyBaseUrl()}/history/${encodeURIComponent(promptId)}`;
+    const historyResponse = await fetchWithTimeout(historyUrl, { cache: "no-store" }, 20_000);
     if (!historyResponse.ok) {
       if (historyResponse.status === 404) {
         return NextResponse.json({ status: "processing" });
@@ -69,37 +49,48 @@ export async function GET(request: Request) {
       | Record<string, ComfyHistoryEntry>
       | null;
     const entry = historyPayload?.[promptId];
-    if (!entry || !entry.outputs || Object.keys(entry.outputs).length === 0) {
+    if (!entry?.outputs || Object.keys(entry.outputs).length === 0) {
       return NextResponse.json({ status: "processing" });
     }
 
-    const outputImage = findOutputImage(entry);
-    if (!outputImage?.filename) {
+    const output = findHistoryMedia(entry);
+    if (!output?.filename) {
       return NextResponse.json({ status: "processing" });
     }
 
-    const outputRoot = path.resolve(COMFY_OUTPUT_DIR);
-    const sourcePath = path.resolve(
-      outputRoot,
-      (outputImage.subfolder ?? "").trim(),
-      path.basename(outputImage.filename)
-    );
-    if (!sourcePath.toLowerCase().startsWith(outputRoot.toLowerCase() + path.sep)) {
-      return NextResponse.json({ error: "Invalid ComfyUI output path." }, { status: 400 });
+    const storagePath = queryValue(searchParams, "storagePath");
+    const localFolderName = queryValue(searchParams, "localFolderName");
+    const source: EditPreviewSource = storagePath ? "storage" : localFolderName ? "local" : "upload";
+    let delivered;
+    try {
+      delivered = await deliverComfyOutput({
+        promptId,
+        output,
+        meta: {
+          filename: queryValue(searchParams, "filename") || output.filename,
+          storagePath,
+          localFolderName,
+          taskId: queryValue(searchParams, "taskId") || queryValue(searchParams, "task_id"),
+          source,
+        },
+      });
+    } catch (error) {
+      if (isComfyNotReady(error)) {
+        return NextResponse.json({ status: "processing" });
+      }
+      throw error;
     }
-    if (!fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile()) {
+    if (!delivered) {
       return NextResponse.json({ status: "processing" });
     }
-
-    const tempDir = path.join(process.cwd(), "public", "temp_ai");
-    fs.mkdirSync(tempDir, { recursive: true });
-    const copiedName = `${promptId}_${path.basename(outputImage.filename)}`;
-    const destinationPath = path.join(tempDir, copiedName);
-    fs.copyFileSync(sourcePath, destinationPath);
 
     return NextResponse.json({
       status: "completed",
-      previewUrl: `/temp_ai/${encodeURIComponent(copiedName)}`,
+      previewUrl: delivered.previewUrl,
+      downloadUrl: delivered.downloadUrl,
+      previewId: delivered.previewId,
+      contentType: delivered.contentType,
+      mediaType: delivered.mediaType,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to check ComfyUI job status.";

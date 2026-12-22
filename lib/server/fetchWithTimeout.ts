@@ -1,5 +1,7 @@
 import { Agent, fetch as undiciFetch } from "undici";
 
+import { applyComfyAuth } from "@/lib/comfy/comfyAuth";
+
 /**
  * fetch wrapper that aligns undici headers/body timeouts with the caller's timeoutMs.
  * Node's default headersTimeout (~300s) is shorter than our merge pipeline (RawTherapee + SNS-HDR),
@@ -10,13 +12,14 @@ export function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = 10_000
 ): Promise<Response> {
-  const signal = init.signal ?? AbortSignal.timeout(timeoutMs);
+  const authed = applyComfyAuth(input, init);
+  const signal = authed.signal ?? AbortSignal.timeout(timeoutMs);
   const dispatcher = new Agent({
     headersTimeout: timeoutMs,
     bodyTimeout: timeoutMs,
     connectTimeout: Math.min(Math.max(timeoutMs, 10_000), 120_000),
   });
-  return undiciFetch(input, { ...init, signal, dispatcher }) as Promise<Response>;
+  return undiciFetch(input, { ...authed, signal, dispatcher }) as Promise<Response>;
 }
 
 export function toFetchErrorMessage(error: unknown, prefix = "Network request failed"): string {

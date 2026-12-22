@@ -4,7 +4,8 @@ import { NextResponse } from "next/server";
 
 import { deleteEditPreview, readEditPreview } from "@/lib/comfy/editPreviewStore";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
-import { saveEditedSibling } from "@/lib/comfy/saveEditedSibling";
+import { comfyRunsRemotely } from "@/lib/comfy/resolveComfyBaseUrl";
+import { localMergedFile, saveEditedSibling } from "@/lib/comfy/saveEditedSibling";
 import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
@@ -92,6 +93,38 @@ function resolveGeneratedMediaDir(): string {
   }
 }
 
+const HOSTED_SAVE_ERROR =
+  "This hosted app can't write into the studio photo folders. Download the preview, or open the photo from Workflow storage so the edit can be saved beside the original.";
+
+function hostedRuntime(): boolean {
+  return comfyRunsRemotely() || process.env.VERCEL === "1";
+}
+
+function resolveAiGeneratePreview(previewUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(previewUrl, "http://localhost");
+  } catch {
+    return null;
+  }
+  if (parsed.pathname !== "/api/ai-generate") {
+    return null;
+  }
+  const safeFile = path.basename(parsed.searchParams.get("file")?.trim() ?? "");
+  if (!safeFile || safeFile === "." || safeFile === "..") {
+    return null;
+  }
+  const absolutePath = path.resolve(process.cwd(), "public", "temp_ai", safeFile);
+  const tempRoot = path.resolve(process.cwd(), "public", "temp_ai");
+  if (!absolutePath.toLowerCase().startsWith(tempRoot.toLowerCase() + path.sep)) {
+    return null;
+  }
+  if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
+    return null;
+  }
+  return absolutePath;
+}
+
 function deriveGeneratedFilename(previewPath: string): string {
   const ext = path.extname(path.basename(previewPath)).toLowerCase();
   const normalizedExt = ext || ".jpg";
@@ -121,6 +154,14 @@ export async function POST(request: Request) {
           { status: 404 }
         );
       }
+      const storageSave = preview.meta.source === "storage" && Boolean(preview.meta.storagePath.trim());
+      const localOriginal = preview.meta.localFolderName
+        ? localMergedFile(preview.meta.localFolderName, preview.meta.filename)
+        : null;
+      const localExists = Boolean(localOriginal && fs.existsSync(localOriginal) && fs.statSync(localOriginal).isFile());
+      if (hostedRuntime() && preview.meta.source === "local" && !storageSave && !localExists) {
+        return NextResponse.json({ error: HOSTED_SAVE_ERROR }, { status: 400 });
+      }
       const saved = await saveEditedSibling(preview.bytes, preview.meta);
       await deleteEditPreview(previewId);
       return NextResponse.json({
@@ -143,11 +184,31 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "previewUrl is required." }, { status: 400 });
     }
 
-    const previewPath = resolvePreviewPath(previewUrl);
+    let previewPath: string;
+    try {
+      previewPath = resolvePreviewPath(previewUrl);
+    } catch (error) {
+      const generated = resolveAiGeneratePreview(previewUrl);
+      if (generated) {
+        previewPath = generated;
+      } else if (hostedRuntime()) {
+        return NextResponse.json({ error: HOSTED_SAVE_ERROR }, { status: 400 });
+      } else {
+        throw error;
+      }
+    }
 
     // Edit mode: preserve the original save behavior in workflow folders.
     if (originalFilename) {
-      const originalPath = resolveSourceImagePath(originalFilename, taskId);
+      let originalPath: string;
+      try {
+        originalPath = resolveSourceImagePath(originalFilename, taskId);
+      } catch (error) {
+        if (hostedRuntime()) {
+          return NextResponse.json({ error: HOSTED_SAVE_ERROR }, { status: 400 });
+        }
+        throw error;
+      }
       const targetDir = path.dirname(originalPath);
       const newFilename = buildWfFilename(originalFilename);
       const targetPath = path.join(targetDir, newFilename);
@@ -161,10 +222,25 @@ export async function POST(request: Request) {
     }
 
     // Generative mode: write to AI_PHOTOS_DIR (or fallback location).
-    const generatedDir = resolveGeneratedMediaDir();
+    let generatedDir: string;
+    try {
+      generatedDir = resolveGeneratedMediaDir();
+    } catch (error) {
+      if (hostedRuntime()) {
+        return NextResponse.json({ error: HOSTED_SAVE_ERROR }, { status: 400 });
+      }
+      throw error;
+    }
     const generatedName = deriveGeneratedFilename(previewPath);
     const generatedPath = path.join(generatedDir, generatedName);
-    fs.copyFileSync(previewPath, generatedPath);
+    try {
+      fs.copyFileSync(previewPath, generatedPath);
+    } catch (error) {
+      if (hostedRuntime()) {
+        return NextResponse.json({ error: HOSTED_SAVE_ERROR }, { status: 400 });
+      }
+      throw error;
+    }
 
     return NextResponse.json({
       success: true,

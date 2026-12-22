@@ -21,3 +21,11 @@ export function comfyUrlIsLoopback(baseUrl: string): boolean {
     return false;
   }
 }
+
+/** Hosted Workflow talks to ComfyUI over COMFYUI_URL (Tailscale Funnel), not a local disk. */
+export function comfyRunsRemotely(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!comfyUrlIsConfigured(env)) {
+    return false;
+  }
+  return !comfyUrlIsLoopback(resolveComfyBaseUrl(env));
+}
