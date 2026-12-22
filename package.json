@@ -153,6 +153,7 @@
         "to": "photoshoot-worker/lib",
         "filter": [
           "bracketGrouping.mjs",
+          "galleryPreviewRegen.mjs",
           "sanitizeStoragePath.mjs",
           "server/fetchWithTimeout.mjs"
         ]

@@ -26,6 +26,7 @@ import {
   parseBracketSizeForDb,
 } from "@/lib/bracketSize";
 import { normalizeSocialHandle } from "@/lib/socialHandles";
+import { buildPublicGalleryUrl } from "@/lib/publicGalleryUrl";
 
 type AmountType = "Net" | "Gross";
 type PhotoshootType =
@@ -1881,6 +1882,16 @@ function HomeContent() {
                     ? "Update task details and save changes to Supabase."
                     : "Fill in the booking details and create a new task in Supabase."}
                 </p>
+                {editingTaskId && generateGallery ? (
+                  <a
+                    href={buildPublicGalleryUrl(editingTaskId)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-2 inline-block text-xs font-medium text-amber-700 underline underline-offset-2 hover:text-amber-600 dark:text-amber-300"
+                  >
+                    Open customer gallery
+                  </a>
+                ) : null}
               </div>
               <button
                 type="button"

@@ -2,15 +2,13 @@ import { createClient } from "@supabase/supabase-js";
 
 import { createGmailDraft, normalizeGmailRecipient } from "@/lib/google";
 import { buildPreviewEmailContent } from "@/lib/previewEmail";
+import { buildPublicGalleryUrl } from "@/lib/publicGalleryUrl";
 
 export type TriggerPreviewEmailResult = {
   ok: boolean;
   error?: string;
   gmailDraftId?: string;
 };
-
-/** Client-facing gallery links must always use production, never localhost/Electron. */
-const PUBLIC_GALLERY_BASE_URL = "https://workflow.abowserphoto.com";
 
 function normalizeCcHeader(raw: string): string | undefined {
   const parts = raw
@@ -77,7 +75,7 @@ export async function createPreviewEmailDraft(taskId: string): Promise<TriggerPr
       typeof row.email_cc === "string" ? normalizeCcHeader(row.email_cc) : undefined;
 
     const shootId = String(row.id);
-    const previewLink = `${PUBLIC_GALLERY_BASE_URL}/gallery/${shootId}`;
+    const previewLink = buildPublicGalleryUrl(shootId);
 
     const { emailVariant, subject, htmlBody, plainTextBody } = buildPreviewEmailContent({
       photoshootType,

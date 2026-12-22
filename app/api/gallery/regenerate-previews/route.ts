@@ -3,7 +3,11 @@ import path from "node:path";
 import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 
-import { readNaturallySortedImageFiles, resolveTaskDir } from "@/app/api/gallery/_shared";
+import { resolveTaskDir } from "@/app/api/gallery/_shared";
+import {
+  findFirstRawPreviewFileForWorkerTouch,
+  listPreviewStorageObjectNames,
+} from "@/lib/galleryPreviewRegen.mjs";
 import { sanitizeStoragePath } from "@/lib/sanitizeStoragePath.mjs";
 
 export const runtime = "nodejs";
@@ -46,15 +50,19 @@ async function deleteSupabasePreviewObjects(
     removedPaths.push(coverPath);
   }
 
-  const { data: listed, error: listError } = await supabase.storage
-    .from(SUPABASE_PREVIEWS_BUCKET)
-    .list(sanitizeStoragePath(localFolderName), { limit: 1000 });
-  if (listError) {
-    throw new Error(`Failed to list preview objects: ${listError.message}`);
+  let listedNames: string[] = [];
+  try {
+    listedNames = await listPreviewStorageObjectNames(
+      supabase,
+      SUPABASE_PREVIEWS_BUCKET,
+      sanitizeStoragePath(localFolderName)
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Failed to list preview objects.";
+    throw new Error(`Failed to list preview objects: ${message}`);
   }
 
-  const folderObjectPaths = (listed ?? [])
-    .map((entry) => entry.name)
+  const folderObjectPaths = listedNames
     .filter((name) => Boolean(name?.trim()))
     .map((name) => `${sanitizeStoragePath(localFolderName)}/${name}`);
 
@@ -142,11 +150,11 @@ function deleteLegacyLocalPreviewFiles(localFolderName: string) {
 
 async function touchRawFolderForWorker(localFolderName: string) {
   const rawDir = resolveTaskDir(localFolderName, "1_Raw");
-  const files = readNaturallySortedImageFiles(rawDir);
-  if (files.length === 0) {
+  const firstRawFile = findFirstRawPreviewFileForWorkerTouch(rawDir);
+  if (!firstRawFile) {
     return false;
   }
-  const targetPath = path.join(rawDir, files[0]!);
+  const targetPath = path.join(rawDir, firstRawFile);
   const now = new Date();
   await fs.promises.utimes(targetPath, now, now);
   return true;
@@ -197,11 +205,13 @@ export async function POST(request: Request) {
     );
     const removedLocalPaths = deleteLegacyLocalPreviewFiles(localFolderName);
 
+    const regenerateRequestedAt = new Date().toISOString();
     const { error: updateError } = await supabase
       .from("tasks")
       .update({
         gallery_previews: {
-          updated_at: new Date().toISOString(),
+          updated_at: regenerateRequestedAt,
+          regenerate_requested_at: regenerateRequestedAt,
           items: selectedPreviewItems,
         },
         cover_image_url: null,
