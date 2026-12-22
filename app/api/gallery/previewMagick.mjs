@@ -7,14 +7,7 @@ export const execFileAsync = promisify(execFile);
 export const PREVIEW_JPEG_QUALITY = 60;
 
 /** Opacity applied only to the watermark layer's alpha channel (never the base photo). */
-export const WATERMARK_OPACITY = 0.34;
-
-/**
- * Drop semi-opaque fill in the tile sheet while keeping logo ink.
- * The watermark PNG uses near-white RGB with mid-range alpha in tile gaps; those
- * pixels create the washed-out haze when composited. Logo strokes sit above this.
- */
-const WATERMARK_ALPHA_INK_THRESHOLD = "70%";
+export const WATERMARK_OPACITY = 0.4;
 
 /** Shoot types that keep landscape gallery tiles / preview framing. */
 export function isLandscapePhotoshootType(photoshootType) {
@@ -71,6 +64,7 @@ async function probePreviewDimensions(sourceFilePath, photoshootType) {
  *
  * Guarantees:
  * - Base photo stays at full opacity (no alpha/opacity ops on the primary buffer).
+ * - The full watermark PNG is composited as-is; no colors or bands are knocked out.
  * - Opacity is applied only to the watermark buffer before a single Over composite.
  * - Watermark is contain-fitted once (no crop / no tile loop / no white extent fill).
  *
@@ -109,19 +103,6 @@ export async function buildWatermarkedPreviewFile({
       "none",
       "-alpha",
       "set",
-      // Remove mid-alpha white/gray tile-fill (haze); keep high-alpha logo ink.
-      "(",
-      "+clone",
-      "-alpha",
-      "extract",
-      "-threshold",
-      WATERMARK_ALPHA_INK_THRESHOLD,
-      ")",
-      "-alpha",
-      "off",
-      "-compose",
-      "copyopacity",
-      "-composite",
       // Contain-fit once inside the resized base (no ^ crop) — full watermark visible.
       "-resize",
       `${width}x${height}`,
