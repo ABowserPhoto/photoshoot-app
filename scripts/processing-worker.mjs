@@ -14,6 +14,16 @@ import { fetchWithTimeout, toFetchErrorMessage } from "../lib/server/fetchWithTi
 
 import { buildLocalFolderNameFromTask } from "./localFolderName.mjs";
 import { buildTimestampBracketsFromDir, normalizeTaskBracketSize } from "../lib/bracketGrouping.mjs";
+import {
+  RAW_PREVIEW_EXTENSIONS,
+  isPreviewRegenSuperseded,
+  listPreviewStorageObjectNames,
+  mergeTaskPreviewSignal,
+  previewStorageObjectIsPresent,
+  readRegenerateRequestedAt,
+  shouldQueuePreviewSyncFromTaskUpdate,
+  shouldReuseExistingPreviewItem,
+} from "../lib/galleryPreviewRegen.mjs";
 import { sanitizeStoragePath } from "../lib/sanitizeStoragePath.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -76,7 +86,6 @@ const CLAIM_STATUS = "pending_processing";
 const ACTIVE_STATUS = "Processing";
 const READY_FOR_REVIEW_STATUS = "Ready for Review";
 const PREVIEW_DEBOUNCE_MS = 1500;
-const RAW_PREVIEW_EXTENSIONS = new Set([".nef", ".cr2", ".cr3", ".arw", ".dng", ".raf", ".rw2", ".orf"]);
 const SELECTS_TRIGGER_EXTENSIONS = new Set([".nef", ".dng"]);
 /** Capture One proxy/sidecar noise — never arm debounce for these. */
 const CHOKIDAR_IGNORED_PATTERNS = [
@@ -158,6 +167,13 @@ const BRACKET_GROUPING_TIMEOUT_MS = readPositiveIntEnv(
 const previewSyncTimers = new Map();
 const previewSyncInFlight = new Set();
 const previewSyncPending = new Set();
+const previewSyncAbort = new Set();
+const lastTaskPreviewSignals = new Map();
+let tasksPreviewRealtimeClient = null;
+let tasksPreviewRealtimeChannel = null;
+let tasksPreviewRealtimeReconnectTimer = null;
+let tasksPreviewRealtimeStopped = false;
+let tasksPreviewRealtimeAttempt = 0;
 const selectsProcessTimers = new Map();
 let rawWatcherStarted = false;
 let selectsWatcherStarted = false;
@@ -483,6 +499,9 @@ async function withPreviewRetry(label, fn, attempts = PREVIEW_RETRY_ATTEMPTS) {
       return await fn();
     } catch (error) {
       lastError = error;
+      if (error && typeof error === "object" && error.code === "PREVIEW_REGEN_SUPERSEDED") {
+        throw error;
+      }
       if (attempt < attempts) {
         const waitMs = PREVIEW_RETRY_BASE_MS * 2 ** (attempt - 1);
         console.warn(`[worker] ${label} failed (attempt ${attempt}/${attempts}). Retrying in ${waitMs}ms.`);
@@ -951,8 +970,39 @@ async function uploadPreviewBuffer(supabase, params) {
   return { storagePath, previewUrl: getPreviewPublicUrl(supabase, storagePath) };
 }
 
-async function persistGalleryPreviews(supabase, taskId, chunks, nextItems, bracketSize) {
+async function readLatestGalleryPreviews(supabase, taskId) {
+  const { data, error } = await supabase
+    .from("tasks")
+    .select("gallery_previews")
+    .eq("id", taskId)
+    .maybeSingle();
+  if (error) {
+    throw new Error(error.message);
+  }
+  return data?.gallery_previews ?? null;
+}
+
+async function persistGalleryPreviews(supabase, taskId, chunks, nextItems, bracketSize, startedRegenToken) {
+  const latestGalleryPreviews = await readLatestGalleryPreviews(supabase, taskId);
+  const latestRegenToken = readRegenerateRequestedAt(latestGalleryPreviews);
+  if (isPreviewRegenSuperseded(startedRegenToken, latestRegenToken)) {
+    const error = new Error(
+      `Preview persist superseded for task ${taskId}: regenerate_requested_at changed from ${startedRegenToken ?? "none"} to ${latestRegenToken}.`
+    );
+    error.code = "PREVIEW_REGEN_SUPERSEDED";
+    throw error;
+  }
+
   await withPreviewRetry(`persist gallery_previews for task ${taskId}`, async () => {
+    const latestBeforeWrite = await readLatestGalleryPreviews(supabase, taskId);
+    const tokenBeforeWrite = readRegenerateRequestedAt(latestBeforeWrite);
+    if (isPreviewRegenSuperseded(startedRegenToken, tokenBeforeWrite)) {
+      const error = new Error(
+        `Preview persist superseded for task ${taskId}: regenerate_requested_at changed from ${startedRegenToken ?? "none"} to ${tokenBeforeWrite}.`
+      );
+      error.code = "PREVIEW_REGEN_SUPERSEDED";
+      throw error;
+    }
     const { error } = await supabase
       .from("tasks")
       .update({
@@ -1083,8 +1133,49 @@ async function syncTaskPreviews(supabase, taskRow) {
   let reusedFromStorageCount = 0;
 
   const existingPreviewItems = parsePreviewItems(taskRow.gallery_previews);
+  const startedRegenToken = readRegenerateRequestedAt(taskRow.gallery_previews);
+  let storageObjectNames = new Set();
+  try {
+    const listedNames = await listPreviewStorageObjectNames(
+      supabase,
+      SUPABASE_PREVIEWS_BUCKET,
+      sanitizeStoragePath(localFolderName)
+    );
+    storageObjectNames = new Set(listedNames);
+  } catch (error) {
+    console.warn(
+      `[worker] Could not list preview Storage objects for ${localFolderName}; missing objects will be re-rendered:`,
+      error instanceof Error ? error.message : error
+    );
+  }
+
+  const supersededResult = async () => {
+    if (previewSyncAbort.has(localFolderName)) {
+      return true;
+    }
+    try {
+      const latestGalleryPreviews = await readLatestGalleryPreviews(supabase, taskRow.id);
+      return isPreviewRegenSuperseded(
+        startedRegenToken,
+        readRegenerateRequestedAt(latestGalleryPreviews)
+      );
+    } catch (error) {
+      console.warn(
+        `[worker] Could not re-check regenerate token for task ${taskRow.id}:`,
+        error instanceof Error ? error.message : error
+      );
+      return previewSyncAbort.has(localFolderName);
+    }
+  };
 
   for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+    if (await supersededResult()) {
+      console.info(
+        `[worker] Aborting stale preview sync for folder [${localFolderName}] (task ${taskRow.id}): a newer regeneration was requested.`
+      );
+      return { superseded: true };
+    }
+
     const chunk = chunks[chunkIndex];
     if (selectedChunkSet.has(chunkIndex)) {
       // Keep historical selection, but do not regenerate selected previews.
@@ -1095,25 +1186,29 @@ async function syncTaskPreviews(supabase, taskRow) {
         resolvePreviewSourceFilename(chunk, previewPreference) ||
         chunk?.[0] ||
         `chunk-${chunkIndex}`;
-      logWorkerSkip(
-        skippedName,
-        `already selected (preview regen skipped, chunk ${chunkIndex}; does not skip merge)`
-      );
-      // Preview regen stops here. Keep every exposure on the preview row so a later
-      // selection/merge still receives the full bracket, not just the preview file.
-      const sourceFiles = chunkSourceFiles(chunk);
-      if (existing?.previewUrl) {
+      const selectedPreviewStillInStorage = shouldReuseExistingPreviewItem(existing, storageObjectNames);
+      if (selectedPreviewStillInStorage) {
+        logWorkerSkip(
+          skippedName,
+          `already selected (preview regen skipped, chunk ${chunkIndex}; does not skip merge)`
+        );
+        // Preview regen stops here. Keep every exposure on the preview row so a later
+        // selection/merge still receives the full bracket, not just the preview file.
+        const sourceFiles = chunkSourceFiles(chunk);
         nextItems.push({
           ...existing,
           sourceFiles,
         });
+        console.log(
+          `[worker] Preview skip kept ${sourceFiles.length} raw file(s) for chunk ${chunkIndex} (merge still uses this full list):`,
+          sourceFiles
+        );
+        selectedSkippedCount += 1;
+        continue;
       }
-      console.log(
-        `[worker] Preview skip kept ${sourceFiles.length} raw file(s) for chunk ${chunkIndex} (merge still uses this full list):`,
-        sourceFiles
+      console.info(
+        `[worker] Selected preview for chunk ${chunkIndex} is missing from Storage; re-rendering ${skippedName}.`
       );
-      selectedSkippedCount += 1;
-      continue;
     }
 
     const firstFilename = resolvePreviewSourceFilename(chunk, previewPreference);
@@ -1129,13 +1224,14 @@ async function syncTaskPreviews(supabase, taskRow) {
     const storagePath = buildPreviewStoragePath(localFolderName, firstFilename, chunkIndex);
 
     try {
-      if (!forceGalleryPreviewDbSync) {
+      if (!forceGalleryPreviewDbSync && !startedRegenToken) {
         const existing = existingPreviewItems.find((item) => item.chunkIndex === chunkIndex);
         if (
           existing &&
           lookupBasename(existing.firstFilename) === lookupBasename(firstFilename) &&
           normalizeLookupPath(existing.storagePath) === normalizeLookupPath(storagePath) &&
-          existing.previewUrl
+          existing.previewUrl &&
+          shouldReuseExistingPreviewItem(existing, storageObjectNames)
         ) {
           const previewUrl = getPreviewPublicUrl(supabase, storagePath) || existing.previewUrl;
           nextItems.push({
@@ -1150,7 +1246,10 @@ async function syncTaskPreviews(supabase, taskRow) {
         }
       }
 
-      const previewAlreadyInStorage = await previewObjectExistsInStorage(supabase, storagePath);
+      const previewAlreadyInStorage =
+        !startedRegenToken &&
+        (previewStorageObjectIsPresent(storagePath, storageObjectNames) ||
+          (await previewObjectExistsInStorage(supabase, storagePath)));
       if (previewAlreadyInStorage) {
         const previewUrl = getPreviewPublicUrl(supabase, storagePath);
         if (previewUrl) {
@@ -1207,21 +1306,38 @@ async function syncTaskPreviews(supabase, taskRow) {
     return;
   }
 
-  await persistGalleryPreviews(
-    supabase,
-    taskRow.id,
-    chunks,
-    nextItems,
-    taskRow.bracket_size ?? null
-  ).catch((error) => {
+  if (await supersededResult()) {
+    console.info(
+      `[worker] Skipping stale gallery_previews persist for folder [${localFolderName}] (task ${taskRow.id}): a newer regeneration was requested.`
+    );
+    return { superseded: true };
+  }
+
+  try {
+    await persistGalleryPreviews(
+      supabase,
+      taskRow.id,
+      chunks,
+      nextItems,
+      taskRow.bracket_size ?? null,
+      startedRegenToken
+    );
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "PREVIEW_REGEN_SUPERSEDED") {
+      console.info(
+        `[worker] Aborted stale gallery_previews persist for task ${taskRow.id} (folder ${localFolderName}).`
+      );
+      return { superseded: true };
+    }
     console.warn(
       `[worker] gallery_previews persist failed for task ${taskRow.id} (folder ${localFolderName}); merge pipeline unaffected:`,
       error instanceof Error ? error.message : error
     );
-  });
+  }
   console.info(
     `[worker] Preview sync [${localFolderName}] complete. Processed: ${processedCount} | Skipped: ${skippedCount} | SelectedSkipped: ${selectedSkippedCount} (preview regen only, merge still runs) | Failed: ${failedCount} | ReusedFromStorage: ${reusedFromStorageCount} | DbItems: ${nextItems.length}`
   );
+  return { superseded: false };
 }
 
 async function syncPreviewsForLocalFolder(localFolderName) {
@@ -1245,6 +1361,7 @@ async function syncPreviewsForLocalFolder(localFolderName) {
   try {
     do {
       previewSyncPending.delete(localFolderName);
+      previewSyncAbort.delete(localFolderName);
 
       const supabase = getSupabaseClient();
       const { data, error } = await supabase
@@ -1261,8 +1378,12 @@ async function syncPreviewsForLocalFolder(localFolderName) {
       if (!data) {
         return;
       }
+      rememberTaskPreviewSignal(data);
       try {
-        await syncTaskPreviews(supabase, data);
+        const result = await syncTaskPreviews(supabase, data);
+        if (result?.superseded) {
+          previewSyncPending.add(localFolderName);
+        }
       } catch (error) {
         console.warn(
           `[worker] Preview sync failed for folder ${localFolderName}; merge pipeline unaffected:`,
@@ -1441,6 +1562,180 @@ function schedulePreviewSync(localFolderName) {
     });
   }, PREVIEW_DEBOUNCE_MS);
   previewSyncTimers.set(localFolderName, timer);
+}
+
+function requestPreviewRegenSync(localFolderName, reason) {
+  if (!localFolderName) {
+    return;
+  }
+  previewSyncAbort.add(localFolderName);
+  previewSyncPending.add(localFolderName);
+  console.info(`[worker] Queueing preview sync for ${localFolderName} (${reason}).`);
+  schedulePreviewSync(localFolderName);
+}
+
+function rememberTaskPreviewSignal(taskRow) {
+  if (!taskRow || taskRow.id == null) {
+    return;
+  }
+  lastTaskPreviewSignals.set(String(taskRow.id), mergeTaskPreviewSignal(null, taskRow));
+}
+
+function hasKnownPreviewSignal(row) {
+  return Boolean(
+    row &&
+      (typeof row.generate_gallery === "boolean" || row.gallery_previews !== undefined)
+  );
+}
+
+function handleTasksPreviewRealtimeUpdate(payload) {
+  const incomingNew = payload?.new && typeof payload.new === "object" ? payload.new : null;
+  if (!incomingNew) {
+    return;
+  }
+  const taskId = incomingNew.id != null ? String(incomingNew.id) : "";
+  const lastSeen = taskId ? lastTaskPreviewSignals.get(taskId) : null;
+  const previousFromPayload = mergeTaskPreviewSignal(lastSeen, payload?.old);
+  const previous = hasKnownPreviewSignal(previousFromPayload) ? previousFromPayload : lastSeen;
+  const next = mergeTaskPreviewSignal(lastSeen, incomingNew);
+  if (taskId) {
+    lastTaskPreviewSignals.set(taskId, next);
+  }
+
+  const decision = shouldQueuePreviewSyncFromTaskUpdate({ previous, next });
+  if (!decision.queue) {
+    return;
+  }
+  requestPreviewRegenSync(decision.localFolderName, decision.reason);
+}
+
+async function seedTaskPreviewSignals(supabase) {
+  let offset = 0;
+  const pageSize = 200;
+  while (true) {
+    const { data, error } = await supabase
+      .from("tasks")
+      .select("id, local_folder_name, generate_gallery, gallery_previews")
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (error) {
+      throw new Error(`Failed to seed preview realtime state: ${error.message}`);
+    }
+    const rows = data ?? [];
+    for (const row of rows) {
+      rememberTaskPreviewSignal(row);
+    }
+    if (rows.length < pageSize) {
+      break;
+    }
+    offset += rows.length;
+  }
+}
+
+function clearTasksPreviewRealtimeReconnectTimer() {
+  if (tasksPreviewRealtimeReconnectTimer) {
+    clearTimeout(tasksPreviewRealtimeReconnectTimer);
+    tasksPreviewRealtimeReconnectTimer = null;
+  }
+}
+
+async function stopTasksPreviewRealtime() {
+  tasksPreviewRealtimeStopped = true;
+  clearTasksPreviewRealtimeReconnectTimer();
+  const channel = tasksPreviewRealtimeChannel;
+  const client = tasksPreviewRealtimeClient;
+  tasksPreviewRealtimeChannel = null;
+  if (channel && client) {
+    try {
+      await client.removeChannel(channel);
+    } catch (error) {
+      console.warn(
+        "[worker] Failed to tear down tasks preview realtime channel:",
+        error instanceof Error ? error.message : error
+      );
+    }
+  }
+}
+
+function scheduleTasksPreviewRealtimeReconnect(reason) {
+  if (tasksPreviewRealtimeStopped) {
+    return;
+  }
+  if (tasksPreviewRealtimeReconnectTimer) {
+    return;
+  }
+  tasksPreviewRealtimeAttempt += 1;
+  const waitMs = Math.min(30_000, 1000 * 2 ** Math.min(tasksPreviewRealtimeAttempt, 5));
+  console.warn(
+    `[worker] Tasks preview realtime disconnected (${reason}); reconnecting in ${waitMs}ms.`
+  );
+  tasksPreviewRealtimeReconnectTimer = setTimeout(() => {
+    tasksPreviewRealtimeReconnectTimer = null;
+    void startTasksPreviewRealtime().catch((error) => {
+      console.error(
+        "[worker] Tasks preview realtime reconnect failed:",
+        error instanceof Error ? error.message : error
+      );
+      scheduleTasksPreviewRealtimeReconnect("reconnect-failed");
+    });
+  }, waitMs);
+}
+
+async function startTasksPreviewRealtime() {
+  tasksPreviewRealtimeStopped = false;
+  clearTasksPreviewRealtimeReconnectTimer();
+
+  if (tasksPreviewRealtimeChannel && tasksPreviewRealtimeClient) {
+    try {
+      await tasksPreviewRealtimeClient.removeChannel(tasksPreviewRealtimeChannel);
+    } catch {
+      // Recreate the channel even if teardown of the previous one fails.
+    }
+    tasksPreviewRealtimeChannel = null;
+  }
+
+  if (!tasksPreviewRealtimeClient) {
+    tasksPreviewRealtimeClient = getSupabaseClient();
+  }
+
+  try {
+    await seedTaskPreviewSignals(tasksPreviewRealtimeClient);
+  } catch (error) {
+    console.warn(
+      "[worker] Could not seed tasks preview realtime state:",
+      error instanceof Error ? error.message : error
+    );
+  }
+
+  const channel = tasksPreviewRealtimeClient
+    .channel("tasks-preview-regen")
+    .on(
+      "postgres_changes",
+      { event: "UPDATE", schema: "public", table: "tasks" },
+      (payload) => {
+        try {
+          handleTasksPreviewRealtimeUpdate(payload);
+        } catch (error) {
+          console.warn(
+            "[worker] Failed to handle tasks preview realtime update:",
+            error instanceof Error ? error.message : error
+          );
+        }
+      }
+    )
+    .subscribe((status, err) => {
+      if (status === "SUBSCRIBED") {
+        tasksPreviewRealtimeAttempt = 0;
+        console.info("[worker] Subscribed to tasks UPDATE events for gallery preview regeneration.");
+        return;
+      }
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+        const reason = err instanceof Error ? err.message : status;
+        scheduleTasksPreviewRealtimeReconnect(reason);
+      }
+    });
+
+  tasksPreviewRealtimeChannel = channel;
 }
 
 function getMergePriorityAt(task) {
@@ -2699,6 +2994,13 @@ async function main() {
   startRawFolderWatcher();
   startSelectsFolderWatcher();
   startWorkerHeartbeat();
+  void startTasksPreviewRealtime().catch((err) => {
+    console.error(
+      "[worker] Tasks preview realtime subscribe failed:",
+      err instanceof Error ? err.message : err
+    );
+    scheduleTasksPreviewRealtimeReconnect("startup-failed");
+  });
 
   await processAwaitingFolderCreation(getSupabaseClient()).catch((err) => {
     console.error("[worker] Initial folder run failed:", err instanceof Error ? err.message : err);
@@ -2767,6 +3069,20 @@ async function main() {
     });
   }, SOCIAL_PUBLISH_POLL_INTERVAL_MS);
 }
+
+function shutdownWorker(signal) {
+  console.info(`[worker] Received ${signal}; closing preview realtime channel.`);
+  void stopTasksPreviewRealtime().finally(() => {
+    process.exit(0);
+  });
+}
+
+process.on("SIGINT", () => {
+  shutdownWorker("SIGINT");
+});
+process.on("SIGTERM", () => {
+  shutdownWorker("SIGTERM");
+});
 
 process.on("unhandledRejection", (reason) => {
   console.error(
