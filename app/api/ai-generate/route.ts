@@ -4,10 +4,12 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
 import { readComfyUploadFilename } from "@/lib/comfy/comfyImageName";
+import { deliverComfyOutput } from "@/lib/comfy/deliverComfyOutput";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
 import { PHOTOS_ROOT } from "@/lib/photosPaths";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
-import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { comfyRunsRemotely, resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,6 +31,8 @@ const TEMP_MEDIA_CONTENT_TYPE: Record<string, string> = {
   ".webp": "image/webp",
   ".gif": "image/gif",
   ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
 };
 
 type GenerateMode = "text2image" | "text2video" | "image2video";
@@ -357,13 +361,59 @@ async function saveOutputToTempAi(
   buffer: Buffer
 ): Promise<string> {
   fs.mkdirSync(TEMP_AI_DIR, { recursive: true });
-  const outputFilename = `${promptId}_${path.basename(output.filename ?? "output")}`;
+  const outputFilename = `${promptId}_${path.basename(output.filename ?? "output")}`.replace(/[^a-zA-Z0-9._-]/g, "_");
   const destinationPath = path.join(TEMP_AI_DIR, outputFilename);
   fs.writeFileSync(destinationPath, buffer);
   return `/api/ai-generate?file=${encodeURIComponent(outputFilename)}`;
 }
 
+async function publishGeneratedMedia(
+  promptId: string,
+  output: ComfyOutputImage,
+  buffer: Buffer,
+  fallbackType: "image" | "video"
+): Promise<{ mediaUrl: string; downloadUrl: string; previewId: string | null; type: "image" | "video" }> {
+  if (!comfyRunsRemotely()) {
+    try {
+      const mediaUrl = await saveOutputToTempAi(promptId, output, buffer);
+      return { mediaUrl, downloadUrl: mediaUrl, previewId: null, type: fallbackType };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "temp write failed";
+      console.error("[ai-generate] local preview write failed:", message);
+    }
+  }
+  const filename = output.filename?.trim() ?? "output";
+  const delivered = await deliverComfyOutput({
+    promptId,
+    output: {
+      filename,
+      subfolder: output.subfolder ?? "",
+      type: output.type ?? "output",
+    },
+    bytes: buffer,
+    meta: { source: "upload", filename },
+  });
+  if (!delivered) {
+    throw new Error("ComfyUI finished, but the output file is not ready yet.");
+  }
+  return {
+    mediaUrl: delivered.previewUrl,
+    downloadUrl: delivered.downloadUrl,
+    previewId: delivered.previewId,
+    type: delivered.mediaType,
+  };
+}
+
+function pendingGenerationResponse(promptId: string, type: "image" | "video") {
+  return NextResponse.json({ success: true, promptId, pending: true, type });
+}
+
 export async function GET(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   const { searchParams } = new URL(request.url);
   const file = (searchParams.get("file") ?? "").trim();
   const safeFile = path.basename(file);
@@ -508,6 +558,11 @@ function parsePositiveInt(value: unknown, fallback: number): number {
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const body = (await request.json()) as {
       mode?: GenerateMode;
@@ -559,11 +614,21 @@ export async function POST(request: Request) {
       patchTextToImageWorkflow(workflow, prompt, width, height);
       promptId = await submitComfyPrompt(workflow);
       console.info(`[ai-generate] mode=text2image prompt_id=${promptId} ${width}x${height}`);
+      if (comfyRunsRemotely()) {
+        return pendingGenerationResponse(promptId, "image");
+      }
       const outputImage = await waitForComfyImageOutput(promptId);
       const outputBuffer = await fetchComfyViewBuffer(outputImage);
-      const mediaUrl = await saveOutputToTempAi(promptId, outputImage, outputBuffer);
-      mediaType = "image";
-      return NextResponse.json({ success: true, promptId, mediaUrl, type: mediaType });
+      const published = await publishGeneratedMedia(promptId, outputImage, outputBuffer, "image");
+      mediaType = published.type;
+      return NextResponse.json({
+        success: true,
+        promptId,
+        mediaUrl: published.mediaUrl,
+        downloadUrl: published.downloadUrl,
+        previewId: published.previewId,
+        type: mediaType,
+      });
     }
 
     if (mode === "text2video") {
@@ -573,33 +638,66 @@ export async function POST(request: Request) {
       console.info(
         `[ai-generate] mode=text2video prompt_id=${promptId} ${width}x${height} length=${length} batch=${batchSize}`
       );
+      if (comfyRunsRemotely()) {
+        return pendingGenerationResponse(promptId, "video");
+      }
       const outputVideo = await waitForComfyVideoOutput(promptId, workflow);
       const outputBuffer = await fetchComfyViewBuffer(outputVideo);
-      const mediaUrl = await saveOutputToTempAi(promptId, outputVideo, outputBuffer);
-      mediaType = "video";
-      return NextResponse.json({ success: true, promptId, mediaUrl, type: mediaType });
+      const published = await publishGeneratedMedia(promptId, outputVideo, outputBuffer, "video");
+      mediaType = published.type;
+      return NextResponse.json({
+        success: true,
+        promptId,
+        mediaUrl: published.mediaUrl,
+        downloadUrl: published.downloadUrl,
+        previewId: published.previewId,
+        type: mediaType,
+      });
     }
 
     workflow = loadWorkflow("image2VideoWorkflow.json");
     const uploadedImageName = readComfyUploadFilename(body.comfyImageName);
     let loadImageName = uploadedImageName;
     if (!loadImageName) {
-      const localSourcePath = resolveLocalSourcePath(sourceImagePath, filename, taskId);
-      const sourceBuffer = fs.readFileSync(localSourcePath);
-      const sourceExt = path.extname(localSourcePath).toLowerCase() || ".jpg";
-      const uploadName = `i2v_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
-      loadImageName = await uploadImageToComfy(sourceBuffer, uploadName);
+      try {
+        const localSourcePath = resolveLocalSourcePath(sourceImagePath, filename, taskId);
+        const sourceBuffer = fs.readFileSync(localSourcePath);
+        const sourceExt = path.extname(localSourcePath).toLowerCase() || ".jpg";
+        const uploadName = `i2v_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
+        loadImageName = await uploadImageToComfy(sourceBuffer, uploadName);
+      } catch (error) {
+        if (comfyRunsRemotely()) {
+          return NextResponse.json(
+            {
+              error:
+                "Upload a source image for Image to Video. Local photo folders are not available on the hosted app.",
+            },
+            { status: 400 }
+          );
+        }
+        throw error;
+      }
     }
     patchImageToVideoWorkflow(workflow, loadImageName, width, height, length, batchSize);
     promptId = await submitComfyPrompt(workflow);
     console.info(
       `[ai-generate] mode=image2video prompt_id=${promptId} image=${loadImageName} ${width}x${height} length=${length} batch=${batchSize}`
     );
+    if (comfyRunsRemotely()) {
+      return pendingGenerationResponse(promptId, "video");
+    }
     const outputVideo = await waitForComfyVideoOutput(promptId, workflow);
     const outputBuffer = await fetchComfyViewBuffer(outputVideo);
-    const mediaUrl = await saveOutputToTempAi(promptId, outputVideo, outputBuffer);
-    mediaType = "video";
-    return NextResponse.json({ success: true, promptId, mediaUrl, type: mediaType });
+    const published = await publishGeneratedMedia(promptId, outputVideo, outputBuffer, "video");
+    mediaType = published.type;
+    return NextResponse.json({
+      success: true,
+      promptId,
+      mediaUrl: published.mediaUrl,
+      downloadUrl: published.downloadUrl,
+      previewId: published.previewId,
+      type: mediaType,
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "AI generation failed.";
     console.error("[ai-generate]", message);

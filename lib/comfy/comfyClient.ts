@@ -48,16 +48,16 @@ export function comfyBaseUrl(): string {
   return resolveComfyBaseUrl();
 }
 
-export function usableLocalComfyInputDir(): string | null {
-  const dir = process.env.COMFYUI_INPUT_DIR?.trim();
-  if (!dir) {
+function usableLocalDirectory(dir: string | undefined): string | null {
+  const trimmed = dir?.trim() ?? "";
+  if (!trimmed) {
     return null;
   }
-  if (process.platform !== "win32" && /^[a-zA-Z]:[\\/]/.test(dir)) {
+  if (process.platform !== "win32" && /^[a-zA-Z]:[\\/]/.test(trimmed)) {
     return null;
   }
   try {
-    const resolved = path.resolve(dir);
+    const resolved = path.resolve(trimmed);
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
       return null;
     }
@@ -65,6 +65,25 @@ export function usableLocalComfyInputDir(): string | null {
   } catch {
     return null;
   }
+}
+
+export function usableLocalComfyInputDir(): string | null {
+  return usableLocalDirectory(process.env.COMFYUI_INPUT_DIR);
+}
+
+export function usableLocalComfyOutputDir(): string | null {
+  const fromEnv = usableLocalDirectory(process.env.COMFYUI_OUTPUT_DIR);
+  if (fromEnv) {
+    return fromEnv;
+  }
+  if (process.env.COMFYUI_OUTPUT_DIR?.trim()) {
+    return null;
+  }
+  if (process.platform !== "win32") {
+    return null;
+  }
+  const root = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
+  return usableLocalDirectory(path.join(root, "output"));
 }
 
 function safeUploadName(filename: string): string {
@@ -231,7 +250,7 @@ export async function fetchComfyViewImage(output: ComfyOutputImage): Promise<Buf
   });
   let response: Response;
   try {
-    response = await fetchWithTimeout(`${baseUrl}/view?${params.toString()}`, { cache: "no-store" }, 60_000);
+    response = await fetchWithTimeout(`${baseUrl}/view?${params.toString()}`, { cache: "no-store" }, 120_000);
   } catch (error) {
     throw failureError(explainComfyFailure(error));
   }

@@ -4,11 +4,11 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
 import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const COMFY_BASE_URL = resolveComfyBaseUrl();
+export const maxDuration = 60;
 
 type WorkflowNode = {
   inputs?: Record<string, unknown>;
@@ -27,6 +27,11 @@ function random15DigitInteger(): number {
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const formData = await request.formData();
     const promptEntry = formData.get("prompt");
@@ -46,7 +51,7 @@ export async function POST(request: Request) {
     samplerNode.inputs.seed = random15DigitInteger();
 
     const response = await fetchWithTimeout(
-      `${COMFY_BASE_URL.replace(/\/$/, "")}/prompt`,
+      `${resolveComfyBaseUrl()}/prompt`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
