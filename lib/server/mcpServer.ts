@@ -1,13 +1,32 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
+import { MOODBOARD_ELEMENT_TYPES } from "@/lib/moodboardElementDefaults";
 import { redactSecrets } from "@/lib/mcpRedact";
+import {
+  moodboardCreateBoard,
+  moodboardCreateElement,
+  moodboardGetBoard,
+  moodboardListBoards,
+  moodboardUpdateBoard,
+  moodboardUpdateElement,
+} from "@/lib/server/mcpMoodboard";
+import {
+  notesCreateNote,
+  notesCreateNotebook,
+  notesGetNote,
+  notesListNotebooks,
+  notesListNotes,
+  notesUpdateNote,
+  notesUpdateNotebook,
+} from "@/lib/server/mcpNotes";
 import {
   plannerCreateTask,
   plannerListAssignees,
   plannerListTasks,
   plannerUpdateTask,
 } from "@/lib/server/mcpPlanner";
+import { NOTEBOOK_ACCESS_LEVELS } from "@/lib/server/notesSupabase";
 import {
   socialGetMetrics,
   socialListClientsAndProfiles,
@@ -61,6 +80,10 @@ async function withServiceClient<T extends ToolOk | ToolErr>(
 
 const optionalString = z.string().trim().min(1).optional();
 const optionalLimit = z.number().int().min(1).max(200).optional();
+const accessLevelSchema = z.enum(NOTEBOOK_ACCESS_LEVELS);
+const elementTypeSchema = z.enum(MOODBOARD_ELEMENT_TYPES);
+const nullableId = z.string().trim().min(1).nullable().optional();
+const contentSchema = z.record(z.string(), z.unknown());
 
 export function createWorkflowMcpServer(): McpServer {
   const server = new McpServer({
@@ -370,6 +393,224 @@ export function createWorkflowMcpServer(): McpServer {
         .strict(),
     },
     async (input) => withServiceClient((supabase) => workflowUpdateShootStatus(supabase, input))
+  );
+
+  server.registerTool(
+    "notes_list_notebooks",
+    {
+      description:
+        "List notebooks, ensuring Studio Chats exists and is pinned first. includeNotes (default false) attaches note summaries. limit defaults to 50 (max 200).",
+      inputSchema: z
+        .object({
+          includeNotes: z.boolean().optional(),
+          limit: optionalLimit,
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => notesListNotebooks(supabase, input))
+  );
+
+  server.registerTool(
+    "notes_create_notebook",
+    {
+      description:
+        "Create a notebook. accessLevel defaults to all. specific requires assignedUserIds. The name Studio Chats is reserved.",
+      inputSchema: z
+        .object({
+          name: z.string().trim().min(1),
+          accessLevel: accessLevelSchema.optional(),
+          assignedUserIds: z.array(z.string()).optional(),
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => notesCreateNotebook(supabase, input))
+  );
+
+  server.registerTool(
+    "notes_update_notebook",
+    {
+      description:
+        "Rename a notebook and/or update accessLevel and assignedUserIds. System notebooks cannot be modified, and Studio Chats cannot be used as a name.",
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1),
+          name: z.string().trim().min(1).optional(),
+          accessLevel: accessLevelSchema.optional(),
+          assignedUserIds: z.array(z.string()).optional(),
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => notesUpdateNotebook(supabase, input))
+  );
+
+  server.registerTool(
+    "notes_list_notes",
+    {
+      description:
+        "List note summaries. Optional filters: notebookId, moodboardId, accessLevel, and case-insensitive search on title or HTML content. includeContent defaults to false.",
+      inputSchema: z
+        .object({
+          notebookId: optionalString,
+          moodboardId: optionalString,
+          accessLevel: accessLevelSchema.optional(),
+          search: optionalString,
+          includeContent: z.boolean().optional(),
+          limit: optionalLimit,
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => notesListNotes(supabase, input))
+  );
+
+  server.registerTool(
+    "notes_get_note",
+    {
+      description: "Fetch one note by id, including its TipTap HTML content.",
+      inputSchema: z.object({ id: z.string().trim().min(1) }).strict(),
+    },
+    async (input) => withServiceClient((supabase) => notesGetNote(supabase, input))
+  );
+
+  server.registerTool(
+    "notes_create_note",
+    {
+      description:
+        "Create a note in notebookId. content is TipTap HTML and defaults to empty. specific access requires assignedUserIds. A moodboard can be linked to only one note. Bumps the notebook updated_at.",
+      inputSchema: z
+        .object({
+          notebookId: z.string().trim().min(1),
+          title: z.string(),
+          content: z.string().optional(),
+          accessLevel: accessLevelSchema.optional(),
+          assignedUserIds: z.array(z.string()).optional(),
+          moodboardId: nullableId,
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => notesCreateNote(supabase, input))
+  );
+
+  server.registerTool(
+    "notes_update_note",
+    {
+      description:
+        "Update a note's title, HTML content, notebook, access, or moodboard link. moodboardId null unlinks. expectedUpdatedAt guards title and content against a newer copy. Bumps notebook updated_at.",
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1),
+          title: z.string().optional(),
+          content: z.string().optional(),
+          notebookId: z.string().trim().min(1).optional(),
+          accessLevel: accessLevelSchema.optional(),
+          assignedUserIds: z.array(z.string()).optional(),
+          moodboardId: nullableId,
+          expectedUpdatedAt: z.string().min(1).optional(),
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => notesUpdateNote(supabase, input))
+  );
+
+  server.registerTool(
+    "moodboard_list_boards",
+    {
+      description:
+        "List moodboards (id, title, studio_task_id, photoshoot_id, created_at). Optional studioTaskId, photoshootId, search, and limit.",
+      inputSchema: z
+        .object({
+          studioTaskId: optionalString,
+          photoshootId: optionalString,
+          search: optionalString,
+          limit: optionalLimit,
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => moodboardListBoards(supabase, input))
+  );
+
+  server.registerTool(
+    "moodboard_get_board",
+    {
+      description:
+        "Fetch a moodboard by id with elements ordered by z_index then id, plus the linked note summary when one exists.",
+      inputSchema: z.object({ id: z.string().trim().min(1) }).strict(),
+    },
+    async (input) => withServiceClient((supabase) => moodboardGetBoard(supabase, input))
+  );
+
+  server.registerTool(
+    "moodboard_create_board",
+    {
+      description:
+        "Create a moodboard. Title defaults to Untitled Moodboard. studioTaskId and photoshootId are optional links.",
+      inputSchema: z
+        .object({
+          title: z.string().optional(),
+          studioTaskId: nullableId,
+          photoshootId: nullableId,
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => moodboardCreateBoard(supabase, input))
+  );
+
+  server.registerTool(
+    "moodboard_update_board",
+    {
+      description:
+        "Update a moodboard title and/or studioTaskId and photoshootId. Pass null to unlink a task or photoshoot.",
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1),
+          title: z.string().optional(),
+          studioTaskId: nullableId,
+          photoshootId: nullableId,
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => moodboardUpdateBoard(supabase, input))
+  );
+
+  server.registerTool(
+    "moodboard_create_element",
+    {
+      description:
+        "Add a note, color, image, link, video, line, drawing, arrow, comment, file, or shape element. Omitted x or y is placed with getSafePosition so it does not overlap existing cards. Image, video, and file content must be URLs, not raw base64.",
+      inputSchema: z
+        .object({
+          moodboardId: z.string().trim().min(1),
+          type: elementTypeSchema,
+          x: z.number().finite().optional(),
+          y: z.number().finite().optional(),
+          width: z.number().finite().positive().optional(),
+          height: z.number().finite().positive().optional(),
+          zIndex: z.number().int().optional(),
+          content: contentSchema.optional(),
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => moodboardCreateElement(supabase, input))
+  );
+
+  server.registerTool(
+    "moodboard_update_element",
+    {
+      description:
+        "Update an element's x, y, width, height, zIndex, and/or content. Content is merged unless replaceContent is true. Image, video, and file content must stay URLs.",
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1),
+          x: z.number().finite().optional(),
+          y: z.number().finite().optional(),
+          width: z.number().finite().positive().optional(),
+          height: z.number().finite().positive().optional(),
+          zIndex: z.number().int().optional(),
+          content: contentSchema.optional(),
+          replaceContent: z.boolean().optional(),
+        })
+        .strict(),
+    },
+    async (input) => withServiceClient((supabase) => moodboardUpdateElement(supabase, input))
   );
 
   return server;

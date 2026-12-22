@@ -14,6 +14,19 @@ export const MCP_TOOL_NAMES = [
   "workflow_create_shoot",
   "workflow_update_shoot",
   "workflow_update_shoot_status",
+  "notes_list_notebooks",
+  "notes_create_notebook",
+  "notes_update_notebook",
+  "notes_list_notes",
+  "notes_get_note",
+  "notes_create_note",
+  "notes_update_note",
+  "moodboard_list_boards",
+  "moodboard_get_board",
+  "moodboard_create_board",
+  "moodboard_update_board",
+  "moodboard_create_element",
+  "moodboard_update_element",
 ] as const;
 
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number];

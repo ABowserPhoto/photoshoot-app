@@ -7,6 +7,11 @@ import { createServerClient } from "@supabase/ssr";
 import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 
+import {
+  freshMoodboardElementContent,
+  MOODBOARD_ELEMENT_DEFAULTS,
+  normalizeMoodboardElement,
+} from "@/lib/moodboardElementDefaults";
 import { getAuthRole } from "@/lib/server/getAuthRole";
 
 /**
@@ -77,32 +82,6 @@ export type MoodboardElementRecord = {
 type Ok<T extends Record<string, unknown> = Record<string, never>> = { ok: true } & T;
 type Err = { ok: false; error: string };
 
-function num(v: unknown, fallback = 0): number {
-  const n = typeof v === "number" ? v : Number(v);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function normalizeElement(row: Record<string, unknown>): MoodboardElementRecord {
-  const rawType = row.type ?? row.element_type ?? "note";
-  const contentRaw = row.content;
-  const content =
-    contentRaw && typeof contentRaw === "object" && !Array.isArray(contentRaw)
-      ? (contentRaw as Record<string, unknown>)
-      : {};
-
-  return {
-    id: String(row.id),
-    moodboard_id: String(row.moodboard_id),
-    type: String(rawType),
-    x: num(row.x),
-    y: num(row.y),
-    width: num(row.width, 200),
-    height: num(row.height, 160),
-    z_index: Math.round(num(row.z_index, 0)),
-    content,
-  };
-}
-
 function normalizeMoodboard(row: Record<string, unknown>): MoodboardRecord {
   return {
     id: String(row.id),
@@ -130,7 +109,7 @@ async function fetchMoodboardElements(
     return { ok: false, error: elErr.message };
   }
 
-  const elements = (elementsRaw ?? []).map((r) => normalizeElement(r as Record<string, unknown>));
+  const elements = (elementsRaw ?? []).map((r) => normalizeMoodboardElement(r as Record<string, unknown>));
   return { ok: true, elements };
 }
 
@@ -513,52 +492,13 @@ export async function createElement(input: {
     return { ok: false, error: "Missing moodboard id." };
   }
 
-  const defaults: Record<string, { w: number; h: number; content: Record<string, unknown> }> = {
-    note: { w: 240, h: 180, content: { text: "", bgHex: "#fef9c3" } },
-    color: { w: 140, h: 140, content: { hex: "#eab308" } },
-    image: { w: 320, h: 220, content: { url: "" } },
-    link: { w: 320, h: 168, content: { url: "", label: "" } },
-    video: { w: 420, h: 280, content: { url: "" } },
-    line: {
-      w: 280,
-      h: 200,
-      content: {
-        strokeColor: "#52525b",
-        strokeWidth: 4,
-        curved: false,
-        x1: 12,
-        y1: 88,
-        x2: 88,
-        y2: 12,
-        qx: 50,
-        qy: 20,
-      },
-    },
-    drawing: { w: 340, h: 260, content: { drawingData: { paths: [] }, strokeHex: "#fafafa" } },
-    comment: { w: 280, h: 320, content: { text: "", userName: "User", avatarUrl: "" } },
-    file: { w: 280, h: 120, content: { url: "", fileName: "" } },
-    shape: { w: 200, h: 160, content: { shapeType: "rectangle", fillHex: "#d4d4d8" } },
-    arrow: {
-      w: 280,
-      h: 200,
-      content: {
-        strokeColor: "#52525b",
-        strokeWidth: 4,
-        curved: false,
-        x1: 12,
-        y1: 88,
-        x2: 88,
-        y2: 12,
-        qx: 50,
-        qy: 20,
-      },
-    },
-  };
-
-  const d = defaults[input.type];
+  const d = MOODBOARD_ELEMENT_DEFAULTS[input.type];
   const jitter = () => 40 + Math.floor(Math.random() * 80);
 
-  let content = { ...d.content, ...input.content };
+  let content: Record<string, unknown> = {
+    ...freshMoodboardElementContent(input.type),
+    ...input.content,
+  };
   if (input.type === "comment") {
     try {
       const profile = await getCommentAuthorDefaults();
@@ -589,7 +529,7 @@ export async function createElement(input: {
     return { ok: false, error: error?.message ?? "Could not create element." };
   }
 
-  return { ok: true, element: normalizeElement(data as Record<string, unknown>) };
+  return { ok: true, element: normalizeMoodboardElement(data as Record<string, unknown>) };
 }
 
 export async function updateElementPosition(input: {
