@@ -22,7 +22,7 @@ async function mcpRpc(body: unknown): Promise<{ status: number; json: Record<str
   return { status: response.status, json };
 }
 
-test("tools/list returns all 15 MCP tools with input schemas", async () => {
+test("tools/list returns all 28 MCP tools with input schemas", async () => {
   const previous = process.env.WORKFLOW_MCP_API_KEY;
   process.env.WORKFLOW_MCP_API_KEY = "mcp-test-key";
   try {
@@ -50,7 +50,7 @@ test("tools/list returns all 15 MCP tools with input schemas", async () => {
     const tools = result.tools ?? [];
     const names = tools.map((tool) => tool.name).sort();
     assert.deepEqual(names, [...MCP_TOOL_NAMES].sort());
-    assert.equal(tools.length, 15);
+    assert.equal(tools.length, 28);
     for (const tool of tools) {
       assert.ok(tool.inputSchema, `${tool.name} is missing an input schema`);
     }
