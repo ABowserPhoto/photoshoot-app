@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Camera, Gem, Home, User } from "lucide-react";
+import { Camera, Gem, Home, Search, User, X } from "lucide-react";
 import {
   celebrateTaskCompletion,
   buildRandomDailyCompletionMessage,
@@ -21,6 +21,7 @@ import MergePromptModal from "./MergePromptModal";
 import ReviewMergedModal from "./ReviewMergedModal";
 import type { BracketSize } from "@/lib/bracketSize";
 import { normalizeBracketSize } from "@/lib/bracketSize";
+import { filterArchivedShoots } from "@/lib/archiveShootSearch";
 
 type ColumnKey =
   | "awaiting-folders"
@@ -757,6 +758,7 @@ export default function KanbanBoard({
   const [board, setBoard] = useState<BoardState>(INITIAL_BOARD);
   const [ipcRefreshSignal, setIpcRefreshSignal] = useState(0);
   const [archivedTasks, setArchivedTasks] = useState<BoardTask[]>([]);
+  const [archiveSearch, setArchiveSearch] = useState("");
   const [collapsedColumns, setCollapsedColumns] = useState<Partial<Record<ColumnKey, boolean>>>({
     completed: true,
   });
@@ -782,6 +784,11 @@ export default function KanbanBoard({
     variant: "loading" | "success" | "error";
   } | null>(null);
   const { isAdmin, isLoading: authRoleLoading } = useAuthRole();
+  const archiveSearchActive = archiveSearch.trim().length > 0;
+  const filteredArchivedTasks = useMemo(
+    () => filterArchivedShoots(archivedTasks, archiveSearch),
+    [archivedTasks, archiveSearch]
+  );
   const boardRef = useRef(board);
   const archivedTasksRef = useRef(archivedTasks);
   const mergePrevColumnRef = useRef<Map<string, ColumnKey>>(new Map());
@@ -1951,50 +1958,91 @@ export default function KanbanBoard({
       ) : null}
       <div className="w-full max-w-full overflow-x-auto pb-3 [scrollbar-color:#4a4a4a_#000000] [&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar-track]:bg-black [&::-webkit-scrollbar-thumb]:bg-zinc-600 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:border [&::-webkit-scrollbar-thumb]:border-black">
         {showArchived ? (
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {archivedTasks.map((task) => (
-              <article
-                key={task.id}
-                onClick={() => onTaskClick?.(task)}
-                className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 shadow-sm dark:border-zinc-700 dark:bg-zinc-800 cursor-pointer"
-              >
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  {[task.photoshootType, task.companyName, task.shootLocation].filter(Boolean).join(" - ") || "Untitled"}
-                </h3>
-                <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                  {[task.contactFirstName, task.contactLastName].filter(Boolean).join(" ") || "No contact"}
-                </p>
-                {task.formattedPhotoshootDate ? (
-                  <p className="mt-2 text-xs font-medium text-zinc-500 dark:text-zinc-400">{task.formattedPhotoshootDate}</p>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    void handleRestoreTask(task);
-                  }}
-                  className="mt-3 rounded-md border border-zinc-300 px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-700"
-                >
-                  Restore
-                </button>
-                {!authRoleLoading && isAdmin ? (
+          <div className="space-y-3">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="relative min-w-0 flex-1">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={archiveSearch}
+                  onChange={(event) => setArchiveSearch(event.target.value)}
+                  placeholder="Search title, client, address, date, or type…"
+                  aria-label="Search archived shoots"
+                  autoComplete="off"
+                  className="h-10 w-full rounded-lg border border-zinc-300 bg-white py-2 pl-10 pr-11 text-sm text-zinc-900 outline-none ring-zinc-400 placeholder:text-zinc-500 focus:ring-2 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 [&::-webkit-search-cancel-button]:hidden"
+                />
+                {archiveSearchActive ? (
                   <button
                     type="button"
-                    disabled={deletingTaskId === task.id}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void handleDeleteTask(task);
-                    }}
-                    className="ml-2 mt-3 rounded-md border border-red-300 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-700 dark:text-red-300 dark:hover:bg-red-950/40"
+                    onClick={() => setArchiveSearch("")}
+                    aria-label="Clear archive search"
+                    className="absolute right-1.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-700 dark:hover:text-zinc-100"
                   >
-                    {deletingTaskId === task.id ? "Deleting..." : "Delete Permanently"}
+                    <X className="h-4 w-4" aria-hidden="true" />
                   </button>
                 ) : null}
-              </article>
-            ))}
-            {!isLoading && archivedTasks.length === 0 ? (
-              <p className="text-sm text-zinc-500 dark:text-zinc-400">No archived tasks yet.</p>
-            ) : null}
+              </div>
+              {!isLoading ? (
+                <p className="shrink-0 text-xs font-medium text-zinc-500 dark:text-zinc-400" aria-live="polite">
+                  {archiveSearchActive
+                    ? `${filteredArchivedTasks.length} of ${archivedTasks.length} archived shoots`
+                    : `${archivedTasks.length} archived ${archivedTasks.length === 1 ? "shoot" : "shoots"}`}
+                </p>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {filteredArchivedTasks.map((task) => (
+                <article
+                  key={task.id}
+                  onClick={() => onTaskClick?.(task)}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 shadow-sm dark:border-zinc-700 dark:bg-zinc-800 cursor-pointer"
+                >
+                  <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    {[task.photoshootType, task.companyName, task.shootLocation].filter(Boolean).join(" - ") || "Untitled"}
+                  </h3>
+                  <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                    {[task.contactFirstName, task.contactLastName].filter(Boolean).join(" ") || "No contact"}
+                  </p>
+                  {task.formattedPhotoshootDate ? (
+                    <p className="mt-2 text-xs font-medium text-zinc-500 dark:text-zinc-400">{task.formattedPhotoshootDate}</p>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void handleRestoreTask(task);
+                    }}
+                    className="mt-3 rounded-md border border-zinc-300 px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                  >
+                    Restore
+                  </button>
+                  {!authRoleLoading && isAdmin ? (
+                    <button
+                      type="button"
+                      disabled={deletingTaskId === task.id}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void handleDeleteTask(task);
+                      }}
+                      className="ml-2 mt-3 rounded-md border border-red-300 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-700 dark:text-red-300 dark:hover:bg-red-950/40"
+                    >
+                      {deletingTaskId === task.id ? "Deleting..." : "Delete Permanently"}
+                    </button>
+                  ) : null}
+                </article>
+              ))}
+              {!isLoading && archivedTasks.length === 0 ? (
+                <p className="text-sm text-zinc-500 dark:text-zinc-400">No archived tasks yet.</p>
+              ) : null}
+              {!isLoading && archivedTasks.length > 0 && filteredArchivedTasks.length === 0 ? (
+                <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                  No archived shoots match “{archiveSearch.trim()}”.
+                </p>
+              ) : null}
+            </div>
           </div>
         ) : (
           <div className="inline-flex min-w-max flex-nowrap gap-4">
