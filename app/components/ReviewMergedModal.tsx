@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import type { BoardTask } from "./KanbanBoard";
 import LightboxViewer from "./LightboxViewer";
+import { ObjectRemovalDialog } from "@/components/objectRemoval/ObjectRemovalSession";
 
 type ReviewMergedModalProps = {
   task: BoardTask | null;
@@ -66,12 +67,15 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
   const [activeActionByFile, setActiveActionByFile] = useState<Record<string, FileAction | null>>({});
   const [messageByFile, setMessageByFile] = useState<Record<string, string>>({});
   const [cacheBusterByFile, setCacheBusterByFile] = useState<Record<string, number>>({});
-  const [removeDialogFile, setRemoveDialogFile] = useState<string | null>(null);
-  const [removeDialogPrompt, setRemoveDialogPrompt] = useState("");
   const [lightboxPhoto, setLightboxPhoto] = useState<{
     imageUrl: string;
     filename: string;
     absoluteLocalPath: string;
+    storagePath: string;
+  } | null>(null);
+  const [editorPhoto, setEditorPhoto] = useState<{
+    imageUrl: string;
+    filename: string;
     storagePath: string;
   } | null>(null);
   const [isMounted, setIsMounted] = useState(false);
@@ -124,8 +128,6 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
       setActiveActionByFile({});
       setMessageByFile({});
       setCacheBusterByFile({});
-      setRemoveDialogFile(null);
-      setRemoveDialogPrompt("");
       setLightboxPhoto(null);
     } catch {
       setLoadError("Network error while loading merged files.");
@@ -147,6 +149,7 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
   useEffect(() => {
     if (!isOpen) {
       setLightboxPhoto(null);
+      setEditorPhoto(null);
     }
   }, [isOpen]);
 
@@ -214,94 +217,12 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
     }
   };
 
-  const submitRemoveObject = async (filename: string, absoluteLocalPath: string, removalTarget: string) => {
-    const safeAbsolutePath = absoluteLocalPath.trim();
-    if (!safeAbsolutePath) {
-      setActionByFile((prev) => ({ ...prev, [filename]: "error" }));
-      setMessageByFile((prev) => ({
-        ...prev,
-        [filename]: "Missing local file path.",
-      }));
-      return;
-    }
-    setActionByFile((prev) => ({ ...prev, [filename]: "loading" }));
-    setActiveActionByFile((prev) => ({ ...prev, [filename]: "remove" }));
-    setMessageByFile((prev) => {
-      const next = { ...prev };
-      delete next[filename];
-      return next;
-    });
-
-    try {
-      const res = await fetch("/api/ai-remove", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          imagePath: safeAbsolutePath,
-          removalTarget,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        error?: unknown;
-        success?: boolean;
-        promptId?: string;
-      } | null;
-      if (!res.ok) {
-        setActionByFile((prev) => ({ ...prev, [filename]: "error" }));
-        setMessageByFile((prev) => ({
-          ...prev,
-          [filename]: toErrorString(data?.error, `Request failed (${res.status})`),
-        }));
-        return;
-      }
-      setActionByFile((prev) => ({ ...prev, [filename]: "ok" }));
-      setMessageByFile((prev) => ({
-        ...prev,
-        [filename]: data?.promptId
-          ? `Object removal queued (prompt ${data.promptId}).`
-          : "Object removal queued.",
-      }));
-      setCacheBusterByFile((prev) => ({ ...prev, [filename]: Date.now() }));
-    } catch {
-      setActionByFile((prev) => ({ ...prev, [filename]: "error" }));
-      setMessageByFile((prev) => ({
-        ...prev,
-        [filename]: "Network error.",
-      }));
-    } finally {
-      setActiveActionByFile((prev) => ({ ...prev, [filename]: null }));
-    }
-  };
-
-  const handleOpenRemoveDialog = (filename: string) => {
-    setRemoveDialogFile(filename);
-    setRemoveDialogPrompt("");
-  };
-
-  const handleCloseRemoveDialog = () => {
-    setRemoveDialogFile(null);
-    setRemoveDialogPrompt("");
-  };
-
-  const handleConfirmRemoveDialog = async () => {
-    if (!removeDialogFile) {
-      return;
-    }
-    const promptText = removeDialogPrompt.trim();
-    if (!promptText) {
-      return;
-    }
-    const targetFile = removeDialogFile;
-    const absoluteLocalPath = absolutePathByName[targetFile] ?? "";
-    handleCloseRemoveDialog();
-    await submitRemoveObject(targetFile, absoluteLocalPath, promptText);
-  };
-
-  const handleOpenAiStudio = (filename: string, photoUrl: string, absoluteLocalPath = "") => {
+  const handleOpenAiStudio = (filename: string, photoUrl: string, absoluteLocalPath = "", storagePath = "") => {
     const normalizedTaskId = taskId.trim() || localFolderName.trim();
     const normalizedFilename = toSafeFilename(filename) || filename.trim();
     const normalizedPhotoUrl = photoUrl.trim();
     const normalizedAbsoluteLocalPath = absoluteLocalPath.trim();
+    const normalizedStoragePath = storagePath.trim();
     if (!normalizedPhotoUrl) {
       return;
     }
@@ -310,6 +231,9 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
     params.set("filename", normalizedFilename);
     if (normalizedAbsoluteLocalPath) {
       params.set("absoluteLocalPath", normalizedAbsoluteLocalPath);
+    }
+    if (normalizedStoragePath) {
+      params.set("storagePath", normalizedStoragePath);
     }
     if (normalizedTaskId) {
       params.set("taskId", normalizedTaskId);
@@ -326,7 +250,7 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
     <div
       className="fixed inset-0 z-[85] flex items-center justify-center bg-black/60 p-4"
       onClick={() => {
-        if (lightboxPhoto) {
+        if (lightboxPhoto || editorPhoto) {
           return;
         }
         onClose();
@@ -386,7 +310,17 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
                     <button
                       type="button"
                       disabled={status === "loading"}
-                      onClick={() => handleOpenRemoveDialog(filename)}
+                      onClick={() => {
+                        const photoUrl = displayUrlByName[filename] ?? "";
+                        if (!photoUrl) {
+                          return;
+                        }
+                        setEditorPhoto({
+                          imageUrl: photoUrl,
+                          filename,
+                          storagePath: storagePathByName[filename] ?? "",
+                        });
+                      }}
                       aria-label={`Remove object from ${filename}`}
                       className="absolute right-2 top-2 z-10 inline-flex h-8 w-8 items-center justify-center rounded-full border border-zinc-300/90 bg-white/90 text-sm text-zinc-900 shadow-sm backdrop-blur hover:bg-white disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-600/90 dark:bg-zinc-900/90 dark:text-zinc-100 dark:hover:bg-zinc-800"
                       title="Magic Wand"
@@ -421,7 +355,12 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
                       type="button"
                       disabled={!src}
                       onClick={() =>
-                        handleOpenAiStudio(filename, src, absolutePathByName[filename] ?? "")
+                        handleOpenAiStudio(
+                          filename,
+                          src,
+                          absolutePathByName[filename] ?? "",
+                          storagePathByName[filename] ?? ""
+                        )
                       }
                       className="absolute bottom-2 left-2 z-10 rounded-md border border-zinc-300/90 bg-white/90 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-zinc-900 shadow-sm backdrop-blur hover:bg-white disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-600/90 dark:bg-zinc-900/90 dark:text-zinc-100 dark:hover:bg-zinc-800"
                       title="Open this photo in AI Studio"
@@ -474,54 +413,15 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
           </div>
         )}
       </div>
-      {removeDialogFile ? (
-        <div className="fixed inset-0 z-[95] flex items-center justify-center bg-black/65 p-4" onClick={handleCloseRemoveDialog}>
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="remove-object-title"
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl dark:bg-zinc-900"
-          >
-            <h3 id="remove-object-title" className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
-              Remove Object
-            </h3>
-            <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-              What would you like to remove?
-            </p>
-            <input
-              type="text"
-              value={removeDialogPrompt}
-              onChange={(event) => setRemoveDialogPrompt(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  void handleConfirmRemoveDialog();
-                }
-              }}
-              autoFocus
-              placeholder="e.g. car, trash can, power line"
-              className="mt-3 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 outline-none ring-0 placeholder:text-zinc-400 focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-zinc-500"
-            />
-            <div className="mt-4 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={handleCloseRemoveDialog}
-                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-sm font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleConfirmRemoveDialog()}
-                disabled={!removeDialogPrompt.trim()}
-                className="rounded-lg bg-zinc-900 px-3 py-1.5 text-sm font-semibold text-white hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300"
-              >
-                Remove
-              </button>
-            </div>
-          </div>
-        </div>
+      {editorPhoto ? (
+        <ObjectRemovalDialog
+          imageUrl={editorPhoto.imageUrl}
+          filename={editorPhoto.filename}
+          taskId={taskId}
+          localFolderName={localFolderName}
+          storagePath={editorPhoto.storagePath}
+          onClose={() => setEditorPhoto(null)}
+        />
       ) : null}
       {isMounted && lightboxPhoto
         ? createPortal(
@@ -533,6 +433,15 @@ export default function ReviewMergedModal({ task, isOpen, onClose }: ReviewMerge
               absoluteLocalPath={lightboxPhoto.absoluteLocalPath}
               storagePath={lightboxPhoto.storagePath}
               onClose={() => setLightboxPhoto(null)}
+              onRemoveObject={() => {
+                const photo = lightboxPhoto;
+                setLightboxPhoto(null);
+                setEditorPhoto({
+                  imageUrl: photo.imageUrl,
+                  filename: photo.filename,
+                  storagePath: photo.storagePath,
+                });
+              }}
             />,
             document.body
           )

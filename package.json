@@ -1,6 +1,6 @@
 {
   "name": "photoshoot-app",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "private": true,
   "main": "main.js",
   "scripts": {
@@ -8,7 +8,9 @@
     "build": "next build",
     "start": "next start -H 0.0.0.0",
     "lint": "eslint",
+    "test": "node --experimental-strip-types --import ./lib/registerTestAlias.mjs --test lib/*.test.ts",
     "worker": "node ./scripts/processing-worker.mjs",
+    "comfy-auth-proxy": "node ./scripts/comfy-auth-proxy.mjs",
     "dev:electron": "wait-on http://localhost:3000 && electron .",
     "electron-dev": "concurrently \"npm run dev\" \"wait-on http://localhost:3000 && electron .\"",
     "dev:desktop": "concurrently \"npm run dev\" \"npm run dev:electron\"",
@@ -19,6 +21,7 @@
     "@dnd-kit/core": "^6.3.1",
     "@google/generative-ai": "^0.24.1",
     "@hello-pangea/dnd": "^18.0.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@supabase/ssr": "^0.10.2",
     "@supabase/supabase-js": "^2.104.1",
     "@tiptap/extension-horizontal-rule": "^3.29.0",
@@ -52,9 +55,11 @@
     "react-select": "^5.10.2",
     "react-sketch-canvas": "^6.2.0",
     "recharts": "^3.8.1",
-    "sharp": "^0.34.5"
+    "sharp": "^0.34.5",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.2",
     "@tailwindcss/postcss": "^4",
     "@types/canvas-confetti": "^1.9.0",
     "@types/node": "^20",
@@ -148,6 +153,7 @@
         "to": "photoshoot-worker/lib",
         "filter": [
           "bracketGrouping.mjs",
+          "galleryPreviewRegen.mjs",
           "sanitizeStoragePath.mjs",
           "server/fetchWithTimeout.mjs"
         ]

@@ -23,6 +23,7 @@ import { publishToInstagram } from "@/app/actions/publish-instagram";
 import { publishToTikTok } from "@/app/actions/publish-tiktok";
 import SchedulerFeedSlot from "@/app/components/SchedulerFeedSlot";
 import SocialConnectionsModal from "@/app/components/SocialConnectionsModal";
+import SocialMetricsPanel from "@/app/components/SocialMetricsPanel";
 import type { SchedulerSocialProfileRow } from "@/lib/schedulerSocialProfile";
 import {
   normalizeInstagramPostType,
@@ -37,6 +38,8 @@ import {
   getTodayDateInput,
   minDateTimeLocalValue,
 } from "@/lib/schedulerDateUtils";
+import { indexEngagementByCaption, lookupEngagementByCaption, type PostEngagementCounts } from "@/lib/postEngagement";
+import { META_OAUTH_SCOPES } from "@/lib/socialOAuthScopes";
 import { supabase } from "@/lib/supabaseClient";
 
 const SLOT_COUNT = 12;
@@ -52,7 +55,7 @@ const DAY_OPTIONS = [
   { key: 0, label: "Su" },
 ] as const;
 
-type Platform = "instagram" | "tiktok";
+type Platform = "instagram" | "tiktok" | "linkedin";
 
 type Slot = {
   id: string;
@@ -263,6 +266,9 @@ function toDisplayPlatform(platform: string | null | undefined): string {
   if (normalized === "tiktok" || normalized === "tik tok") {
     return "TikTok";
   }
+  if (normalized === "linkedin") {
+    return "LinkedIn";
+  }
   return normalized.charAt(0).toUpperCase() + normalized.slice(1);
 }
 
@@ -282,6 +288,13 @@ function getPlatformIcon(platform: string | null | undefined, className = "h-3.5
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className} aria-hidden="true">
         <path d="M14 4v8.5a3.5 3.5 0 1 1-3.5-3.5" />
         <path d="M14 7a5 5 0 0 0 4 2" />
+      </svg>
+    );
+  }
+  if (normalized === "linkedin") {
+    return (
+      <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+        <path d="M6.5 9H4v11h2.5V9zM5.2 4C4.4 4 3.8 4.6 3.8 5.4s.6 1.4 1.4 1.4 1.5-.6 1.5-1.4S6 4 5.2 4zM20 20h-2.5v-5.6c0-1.6-.6-2.6-2-2.6-1 0-1.6.7-1.9 1.4-.1.2-.1.6-.1.9V20H11V9h2.4v1.5c.4-.7 1.3-1.8 3.2-1.8 2.3 0 4 1.5 4 4.8V20z" />
       </svg>
     );
   }
@@ -462,6 +475,9 @@ export default function SchedulerPage() {
   const [hoveredSlot, setHoveredSlot] = useState<number | null>(null);
   const [draggingSlot, setDraggingSlot] = useState<number | null>(null);
   const [editingSlotIndex, setEditingSlotIndex] = useState<number | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [isDeletingPost, setIsDeletingPost] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [captionDraft, setCaptionDraft] = useState("");
   const [postTypeDraft, setPostTypeDraft] = useState<InstagramPostType>("FEED");
   const [useCustomSchedule, setUseCustomSchedule] = useState(false);
@@ -479,6 +495,10 @@ export default function SchedulerPage() {
   const [persistenceError, setPersistenceError] = useState<string | null>(null);
   const [mobileConfigOpen, setMobileConfigOpen] = useState(false);
   const [continuityOpen, setContinuityOpen] = useState(false);
+  const [clientView, setClientView] = useState<"schedule" | "metrics">("schedule");
+  const [cachedPostEngagement, setCachedPostEngagement] = useState<
+    Array<{ title: string; counts: PostEngagementCounts }>
+  >([]);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const syncingFromDbRef = useRef(false);
 
@@ -515,6 +535,29 @@ export default function SchedulerPage() {
         window.alert(`TikTok connection failed: ${tiktokErr}`);
       }
       window.history.replaceState({}, "", "/scheduler");
+      return;
+    }
+    if (params.get("linkedin_connected") === "1") {
+      setProfilesRefreshKey((k) => k + 1);
+      setSocialConnectionsOpen(true);
+      setClientView("metrics");
+      const warning = params.get("linkedin_warning");
+      window.alert(
+        warning === "no_organization"
+          ? "LinkedIn connected, but no administered company page was found. Metrics are available for organization pages only."
+          : "LinkedIn connected successfully."
+      );
+      window.history.replaceState({}, "", "/scheduler");
+      return;
+    }
+    const linkedinErr = params.get("linkedin_error");
+    if (linkedinErr) {
+      try {
+        window.alert(`LinkedIn connection failed: ${decodeURIComponent(linkedinErr)}`);
+      } catch {
+        window.alert(`LinkedIn connection failed: ${linkedinErr}`);
+      }
+      window.history.replaceState({}, "", "/scheduler");
     }
   }, []);
 
@@ -527,8 +570,7 @@ export default function SchedulerPage() {
     const base =
       process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/$/, "") || window.location.origin;
     const redirectUri = `${base}/api/auth/meta`;
-    const scope =
-      "instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement,business_management";
+    const scope = META_OAUTH_SCOPES;
     const qs = new URLSearchParams({
       client_id: appId,
       redirect_uri: redirectUri,
@@ -540,6 +582,42 @@ export default function SchedulerPage() {
     });
     setMetaOAuthHref(`https://www.facebook.com/v19.0/dialog/oauth?${qs.toString()}`);
   }, [activeProfileId]);
+
+  useEffect(() => {
+    const clientId = activeClientId.trim();
+    const isClient = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clientId);
+    const controller = new AbortController();
+    let cancelled = false;
+    void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      if (!isClient) {
+        setCachedPostEngagement([]);
+        return;
+      }
+      try {
+        const response = await fetch(`/api/social/post-metrics?clientId=${encodeURIComponent(clientId)}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        const payload = (await response.json().catch(() => null)) as {
+          posts?: Array<{ title?: string; counts?: PostEngagementCounts }>;
+        } | null;
+        if (cancelled || !response.ok || !Array.isArray(payload?.posts)) return;
+        setCachedPostEngagement(
+          payload.posts.flatMap((post) =>
+            post && typeof post.title === "string" && post.counts ? [{ title: post.title, counts: post.counts }] : []
+          )
+        );
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeClientId, clientView]);
 
   useEffect(() => {
     return () => {
@@ -1120,6 +1198,8 @@ export default function SchedulerPage() {
           }
         });
     }
+    setDeleteConfirmOpen(false);
+    setDeleteError(null);
     setEditingSlotIndex(null);
     setIsGeneratingTags(false);
   };
@@ -1359,6 +1439,10 @@ export default function SchedulerPage() {
     () => clients.find((client) => client.id === activeClientId)?.name ?? "Client",
     [clients, activeClientId]
   );
+  const engagementByCaption = useMemo(
+    () => indexEngagementByCaption(cachedPostEngagement),
+    [cachedPostEngagement]
+  );
   const activeProfile = useMemo(
     () => profiles.find((profile) => profile.id === activeProfileId) ?? null,
     [profiles, activeProfileId]
@@ -1551,17 +1635,18 @@ export default function SchedulerPage() {
     })();
   };
 
-  const handleDeleteScheduledPost = (absoluteIndex: number) => {
-    if (!activeProfileId) {
+  const confirmDeleteScheduledPost = () => {
+    if (!activeProfileId || editingSlotIndex === null || isDeletingPost) {
       return;
     }
+    const absoluteIndex = editingSlotIndex;
     const target = slots[absoluteIndex];
     if (!target) {
       return;
     }
-    if (!window.confirm("Are you sure you want to delete this post?")) {
-      return;
-    }
+
+    setIsDeletingPost(true);
+    setDeleteError(null);
 
     void (async () => {
       try {
@@ -1570,7 +1655,6 @@ export default function SchedulerPage() {
           throw new Error(result.error);
         }
 
-        const wasEditing = editingSlotIndex === absoluteIndex;
         updateActiveData((data) => {
           if (absoluteIndex < 0 || absoluteIndex >= data.slots.length) {
             return data;
@@ -1579,11 +1663,10 @@ export default function SchedulerPage() {
           nextSlots[absoluteIndex] = null;
           return { ...data, slots: nextSlots };
         });
-        if (wasEditing) {
-          setEditingSlotIndex(null);
-          setCaptionDraft("");
-          setIsGeneratingTags(false);
-        }
+        setEditingSlotIndex(null);
+        setCaptionDraft("");
+        setIsGeneratingTags(false);
+        setDeleteConfirmOpen(false);
 
         if (target.fileUrl.startsWith("blob:")) {
           URL.revokeObjectURL(target.fileUrl);
@@ -1597,7 +1680,11 @@ export default function SchedulerPage() {
           absoluteIndex,
           error,
         });
-        setPersistenceError(error instanceof Error ? error.message : "Could not delete post.");
+        const message = error instanceof Error ? error.message : "Could not delete post.";
+        setDeleteError(message);
+        setPersistenceError(message);
+      } finally {
+        setIsDeletingPost(false);
       }
     })();
   };
@@ -1975,6 +2062,47 @@ export default function SchedulerPage() {
           ) : null}
         </div>
 
+        <div className="mb-4 flex flex-wrap gap-2" role="tablist" aria-label={`${activeClientName} views`}>
+          {(
+            [
+              ["schedule", "Schedule"],
+              ["metrics", "Metrics"],
+            ] as const
+          ).map(([id, label]) => {
+            const selected = clientView === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => setClientView(id)}
+                className={`rounded-md border px-4 py-2 text-xs font-semibold ${
+                  selected
+                    ? "border-zinc-200 bg-zinc-100 text-zinc-900"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        {clientView === "metrics" ? (
+          <SocialMetricsPanel
+            key={activeClientId || "none"}
+            clientId={activeClientId}
+            clientName={activeClientName}
+            onManageConnections={() => {
+              if (!activeProfileId) {
+                window.alert("Add an account for this client before connecting a platform.");
+                return;
+              }
+              setSocialConnectionsOpen(true);
+            }}
+          />
+        ) : (
         <div className="relative mx-auto flex w-full max-w-full flex-col items-stretch justify-start py-2 md:mt-8 md:h-[85vh] md:items-center md:justify-center">
           <button
             type="button"
@@ -2119,10 +2247,18 @@ export default function SchedulerPage() {
                       isDragging={draggingSlot === absoluteIndex}
                       draggingSlot={draggingSlot}
                       scheduledLabel={label}
-                      onDelete={handleDeleteScheduledPost}
-                      onEdit={setEditingSlotIndex}
+                      onEdit={(index) => {
+                        setDeleteConfirmOpen(false);
+                        setDeleteError(null);
+                        setEditingSlotIndex(index);
+                      }}
                       onNativeDrop={handleDrop}
                       platformIcon={getPlatformIcon}
+                      engagement={
+                        slot?.status === "published"
+                          ? lookupEngagementByCaption(engagementByCaption, slot.caption)?.counts ?? null
+                          : null
+                      }
                     />
                   );
                 })}
@@ -2141,6 +2277,7 @@ export default function SchedulerPage() {
             </DndContext>
           </div>
         </div>
+        )}
       </section>
 
       {editingSlotIndex !== null && editingSlot ? (
@@ -2282,55 +2419,127 @@ export default function SchedulerPage() {
                 </button>
                 <div className="text-xs text-zinc-500" />
               </div>
-              <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <button
                   type="button"
                   onClick={() => {
-                    setEditingSlotIndex(null);
-                    setIsGeneratingTags(false);
+                    setDeleteError(null);
+                    setDeleteConfirmOpen(true);
                   }}
-                  className="rounded border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-semibold text-zinc-300 hover:bg-zinc-800"
+                  disabled={isDeletingPost || isPublishing || isPublishingTikTok || isSavingSchedule}
+                  className="w-full rounded border border-red-500/50 bg-zinc-900 px-4 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
                 >
-                  Cancel
+                  Delete post
                 </button>
-                <button
-                  type="button"
-                  onClick={handlePublishNow}
-                  disabled={isPublishing || isPublishingTikTok}
-                  className="rounded border border-fuchsia-500 bg-gradient-to-r from-fuchsia-600 to-pink-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:from-fuchsia-500 hover:to-pink-500 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {isPublishing ? "Publishing…" : "🚀 Publish to Instagram"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handlePublishTikTok()}
-                  disabled={
-                    isPublishingTikTok ||
-                    isPublishing ||
-                    !editingSlot ||
-                    !activeProfile ||
-                    !hasTikTokConnected(activeProfile) ||
-                    !isSchedulerMp4VideoUrl(editingSlot.fileUrl)
-                  }
-                  className="rounded border border-cyan-500/70 bg-cyan-950/50 px-4 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-900/50 disabled:cursor-not-allowed disabled:opacity-45"
-                  title={
-                    !activeProfile || !hasTikTokConnected(activeProfile)
-                      ? "Connect TikTok via Manage Connections first"
-                      : editingSlot && !isSchedulerMp4VideoUrl(editingSlot.fileUrl)
-                        ? "Requires a public .mp4 file URL"
-                        : undefined
-                  }
-                >
-                  {isPublishingTikTok ? "Publishing…" : "🎵 Publish to TikTok"}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveCaption}
-                  className="rounded border border-blue-500 bg-blue-500/90 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
-                >
-                  Save Caption
-                </button>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteConfirmOpen(false);
+                      setDeleteError(null);
+                      setEditingSlotIndex(null);
+                      setIsGeneratingTags(false);
+                    }}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-semibold text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePublishNow}
+                    disabled={isPublishing || isPublishingTikTok}
+                    className="rounded border border-fuchsia-500 bg-gradient-to-r from-fuchsia-600 to-pink-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:from-fuchsia-500 hover:to-pink-500 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isPublishing ? "Publishing…" : "🚀 Publish to Instagram"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handlePublishTikTok()}
+                    disabled={
+                      isPublishingTikTok ||
+                      isPublishing ||
+                      !editingSlot ||
+                      !activeProfile ||
+                      !hasTikTokConnected(activeProfile) ||
+                      !isSchedulerMp4VideoUrl(editingSlot.fileUrl)
+                    }
+                    className="rounded border border-cyan-500/70 bg-cyan-950/50 px-4 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-900/50 disabled:cursor-not-allowed disabled:opacity-45"
+                    title={
+                      !activeProfile || !hasTikTokConnected(activeProfile)
+                        ? "Connect TikTok via Manage Connections first"
+                        : editingSlot && !isSchedulerMp4VideoUrl(editingSlot.fileUrl)
+                          ? "Requires a public .mp4 file URL"
+                          : undefined
+                    }
+                  >
+                    {isPublishingTikTok ? "Publishing…" : "🎵 Publish to TikTok"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveCaption}
+                    className="rounded border border-blue-500 bg-blue-500/90 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                  >
+                    Save Caption
+                  </button>
+                </div>
               </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {deleteConfirmOpen && editingSlot ? (
+        <div
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!isDeletingPost) {
+              setDeleteConfirmOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-post-title"
+            aria-describedby="delete-post-description"
+            onClick={(event) => event.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-white/10 bg-zinc-900 p-6 shadow-2xl"
+          >
+            <h3 id="delete-post-title" className="text-lg font-semibold text-zinc-100">
+              Delete post
+            </h3>
+            <p id="delete-post-description" className="mt-1 text-sm leading-relaxed text-zinc-400">
+              This removes the post from the scheduler and its publish queue only. If it is already on
+              Instagram or TikTok, it stays there.
+            </p>
+            {editingSlot.status === "scheduled_with_meta" || editingSlot.metaCreationId ? (
+              <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+                Instagram already has a publish time for this post. Deleting it here does not cancel that,
+                and does not remove anything live.
+              </p>
+            ) : null}
+            {deleteError ? (
+              <p className="mt-3 text-xs leading-relaxed text-red-300" role="alert">
+                {deleteError}
+              </p>
+            ) : null}
+            <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmOpen(false)}
+                disabled={isDeletingPost}
+                className="rounded-lg border border-zinc-700 px-4 py-2 text-sm font-semibold text-zinc-300 transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteScheduledPost}
+                disabled={isDeletingPost}
+                className="rounded-lg border border-red-500/50 bg-red-950/40 px-4 py-2 text-sm font-semibold text-red-100 transition hover:bg-red-950/70 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {isDeletingPost ? "Deleting…" : "Delete post"}
+              </button>
             </div>
           </div>
         </div>
@@ -2362,6 +2571,7 @@ export default function SchedulerPage() {
                 >
                   <option value="instagram">Instagram</option>
                   <option value="tiktok">TikTok</option>
+                  <option value="linkedin">LinkedIn</option>
                 </select>
               </label>
 

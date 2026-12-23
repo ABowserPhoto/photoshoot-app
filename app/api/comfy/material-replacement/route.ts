@@ -5,14 +5,15 @@ import { NextResponse } from "next/server";
 
 import { readComfyUploadFilename } from "@/lib/comfy/comfyImageName";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
+import { stageComfyInputBytes, stageComfyInputFile } from "@/lib/comfy/stageComfyInput";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
-const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
-const COMFY_INPUT_DIR = process.env.COMFYUI_INPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "input");
 const VALID_IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"]);
 
 type WorkflowNode = {
@@ -37,6 +38,11 @@ function random15DigitInteger(): number {
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const formData = await request.formData();
     const filenameEntry = formData.get("filename");
@@ -60,22 +66,18 @@ export async function POST(request: Request) {
       );
     }
 
-    const comfyInputDirResolved = path.resolve(COMFY_INPUT_DIR);
-    fs.mkdirSync(comfyInputDirResolved, { recursive: true });
-
     let mainTempFilename = comfyImageName;
     if (!mainTempFilename) {
       const sourceImagePath = resolveSourceImagePath(filename, taskId);
       const sourceExt = path.extname(sourceImagePath).toLowerCase() || ".jpg";
-      mainTempFilename = `temp_material_main_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
-      fs.copyFileSync(sourceImagePath, path.join(comfyInputDirResolved, mainTempFilename));
+      const mainName = `temp_material_main_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
+      mainTempFilename = await stageComfyInputFile(sourceImagePath, mainName);
     }
 
     const refExt = ensureImageExtension(firstReferenceFile.name || "", ".jpg");
-    const refTempFilename = `ref_mat_${Date.now()}_${randomUUID().slice(0, 8)}${refExt}`;
-    const refTargetPath = path.join(comfyInputDirResolved, refTempFilename);
+    const refName = `ref_mat_${Date.now()}_${randomUUID().slice(0, 8)}${refExt}`;
     const refBytes = Buffer.from(await firstReferenceFile.arrayBuffer());
-    fs.writeFileSync(refTargetPath, refBytes);
+    const refTempFilename = await stageComfyInputBytes(refBytes, refName);
 
     const workflow = loadMaterialReplacementWorkflowTemplate();
     const mainLoadNode = workflow["41"];
@@ -95,7 +97,7 @@ export async function POST(request: Request) {
     samplerNode.inputs.seed = random15DigitInteger();
 
     const response = await fetchWithTimeout(
-      `${COMFY_BASE_URL.replace(/\/$/, "")}/prompt`,
+      `${resolveComfyBaseUrl()}/prompt`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },

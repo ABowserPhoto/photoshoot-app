@@ -1,14 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+
+import { deliverComfyOutput, findHistoryMedia, isComfyNotReady } from "@/lib/comfy/deliverComfyOutput";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
 
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
-// Assembled at runtime so Node File Tracing doesn't try to bundle the ComfyUI install.
-const COMFY_DEFAULT_ROOT =
-  process.env.COMFYUI_PATH?.trim() || ["C:", "ComfyUI_windows_portable", "ComfyUI"].join("/");
-const COMFY_OUTPUT_DIR =
-  process.env.COMFYUI_OUTPUT_DIR?.trim() || [COMFY_DEFAULT_ROOT, "output"].join("/");
+const COMFY_BASE_URL = resolveComfyBaseUrl();
 
 type WorkflowNode = {
   inputs?: Record<string, unknown>;
@@ -16,19 +14,8 @@ type WorkflowNode = {
   _meta?: { title?: string };
 };
 
-type ComfyOutputImage = {
-  filename?: string;
-  subfolder?: string;
-  type?: string;
-};
-
-type ComfyOutputNode = {
-  images?: ComfyOutputImage[];
-  gifs?: ComfyOutputImage[];
-};
-
 type ComfyHistoryEntry = {
-  outputs?: Record<string, ComfyOutputNode>;
+  outputs?: Record<string, { images?: Array<{ filename?: string }>; gifs?: Array<{ filename?: string }> }>;
 };
 
 function loadTextToPhotoWorkflowTemplate(): Record<string, WorkflowNode> {
@@ -40,21 +27,6 @@ function loadTextToPhotoWorkflowTemplate(): Record<string, WorkflowNode> {
 
 function random15DigitInteger(): number {
   return Math.floor(100_000_000_000_000 + Math.random() * 900_000_000_000_000);
-}
-
-function findOutputImage(entry: ComfyHistoryEntry): ComfyOutputImage | null {
-  const outputs = entry.outputs ?? {};
-  for (const node of Object.values(outputs)) {
-    const imageCandidate = node.images?.find((item) => Boolean(item?.filename));
-    if (imageCandidate?.filename) {
-      return imageCandidate;
-    }
-    const gifCandidate = node.gifs?.find((item) => Boolean(item?.filename));
-    if (gifCandidate?.filename) {
-      return gifCandidate;
-    }
-  }
-  return null;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -138,34 +110,28 @@ async function resolveComfyPreviewUrl(promptId: string): Promise<
     return { status: "processing" };
   }
 
-  const outputImage = findOutputImage(entry);
+  const outputImage = findHistoryMedia(entry);
   if (!outputImage?.filename) {
     return { status: "processing" };
   }
 
-  const outputRoot = path.resolve(COMFY_OUTPUT_DIR);
-  const sourcePath = path.resolve(
-    outputRoot,
-    (outputImage.subfolder ?? "").trim(),
-    path.basename(outputImage.filename)
-  );
-  if (!sourcePath.toLowerCase().startsWith(outputRoot.toLowerCase() + path.sep)) {
-    return { status: "error", error: "Invalid ComfyUI output path." };
+  try {
+    const delivered = await deliverComfyOutput({
+      promptId,
+      output: outputImage,
+      meta: { source: "upload", filename: outputImage.filename },
+    });
+    if (!delivered) {
+      return { status: "processing" };
+    }
+    return { status: "completed", previewUrl: delivered.previewUrl };
+  } catch (error) {
+    if (isComfyNotReady(error)) {
+      return { status: "processing" };
+    }
+    const message = error instanceof Error ? error.message : "Could not retrieve the ComfyUI image.";
+    return { status: "error", error: message };
   }
-  if (!fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile()) {
-    return { status: "processing" };
-  }
-
-  const tempDir = path.join([process.cwd()].join(""), "public", "temp_ai");
-  fs.mkdirSync(tempDir, { recursive: true });
-  const copiedName = `${promptId}_${path.basename(outputImage.filename)}`;
-  const destinationPath = path.join(tempDir, copiedName);
-  fs.copyFileSync(sourcePath, destinationPath);
-
-  return {
-    status: "completed",
-    previewUrl: `/temp_ai/${encodeURIComponent(copiedName)}`,
-  };
 }
 
 export async function waitForTextToPhotoPreview(

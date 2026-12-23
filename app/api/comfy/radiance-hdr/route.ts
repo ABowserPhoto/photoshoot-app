@@ -6,14 +6,14 @@ import { NextResponse } from "next/server";
 import { readComfyUploadFilename } from "@/lib/comfy/comfyImageName";
 import { PHOTOS_ROOT } from "@/lib/photosPaths";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
+import { stageComfyInputFile } from "@/lib/comfy/stageComfyInput";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
-const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
-const COMFY_INPUT_DIR = process.env.COMFYUI_INPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "input");
+export const maxDuration = 60;
 
 type WorkflowNode = {
   inputs?: Record<string, unknown>;
@@ -108,6 +108,11 @@ function resolveLocalSourcePath(sourceImagePath: string, filename: string, taskI
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const formData = await request.formData();
     const filename = typeof formData.get("filename") === "string" ? String(formData.get("filename")).trim() : "";
@@ -121,9 +126,8 @@ export async function POST(request: Request) {
     if (!comfyInputFilename) {
       const localSourcePath = resolveLocalSourcePath(sourceImagePath, filename, taskId);
       const sourceExt = path.extname(localSourcePath).toLowerCase() || ".jpg";
-      comfyInputFilename = `temp_radiance_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
-      fs.mkdirSync(path.resolve(COMFY_INPUT_DIR), { recursive: true });
-      fs.copyFileSync(localSourcePath, path.join(path.resolve(COMFY_INPUT_DIR), comfyInputFilename));
+      const stagedName = `temp_radiance_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
+      comfyInputFilename = await stageComfyInputFile(localSourcePath, stagedName);
     }
 
     const workflow = loadRadianceWorkflowTemplate();
@@ -175,7 +179,7 @@ export async function POST(request: Request) {
     acesOutputNode.inputs.gamut_compress = gamutCompress;
 
     const response = await fetchWithTimeout(
-      `${COMFY_BASE_URL.replace(/\/$/, "")}/prompt`,
+      `${resolveComfyBaseUrl()}/prompt`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },

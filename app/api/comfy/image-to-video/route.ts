@@ -3,15 +3,16 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
+import { readComfyUploadFilename } from "@/lib/comfy/comfyImageName";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
+import { stageComfyInputBytes, stageComfyInputFile } from "@/lib/comfy/stageComfyInput";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
-const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
-const COMFY_INPUT_DIR = process.env.COMFYUI_INPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "input");
+export const maxDuration = 60;
 
 type WorkflowNode = {
   inputs?: Record<string, unknown>;
@@ -30,27 +31,51 @@ function random15DigitInteger(): number {
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const formData = await request.formData();
     const filenameEntry = formData.get("filename");
     const promptEntry = formData.get("prompt");
     const taskIdEntry = formData.get("taskId") ?? formData.get("task_id");
+    const imageEntry = formData.get("image") ?? formData.get("imageFile");
     const filename = typeof filenameEntry === "string" ? filenameEntry.trim() : "";
     const prompt = typeof promptEntry === "string" ? promptEntry.trim() : "";
     const taskId = typeof taskIdEntry === "string" ? taskIdEntry.trim() : "";
+    const uploadedImageName = readComfyUploadFilename(formData.get("comfyImageName"));
 
-    if (!filename) {
-      return NextResponse.json({ error: "filename is required." }, { status: 400 });
+    let comfyInputFilename = uploadedImageName;
+    if (!comfyInputFilename && imageEntry instanceof File && imageEntry.size > 0) {
+      const bytes = Buffer.from(await imageEntry.arrayBuffer());
+      const uploadName = imageEntry.name?.trim() || `temp_image_to_video_${Date.now()}.png`;
+      comfyInputFilename = await stageComfyInputBytes(bytes, uploadName);
     }
-
-    const sourceImagePath = resolveSourceImagePath(filename, taskId);
-    const sourceExt = path.extname(sourceImagePath).toLowerCase() || ".jpg";
-    const uniqueBase = `temp_image_to_video_${Date.now()}_${randomUUID().slice(0, 8)}`;
-    const comfyInputFilename = `${uniqueBase}${sourceExt}`;
-    const comfyInputDirResolved = path.resolve(COMFY_INPUT_DIR);
-    fs.mkdirSync(comfyInputDirResolved, { recursive: true });
-    const comfyInputFilePath = path.join(comfyInputDirResolved, comfyInputFilename);
-    fs.copyFileSync(sourceImagePath, comfyInputFilePath);
+    if (!comfyInputFilename && filename) {
+      try {
+        const sourceImagePath = resolveSourceImagePath(filename, taskId);
+        const sourceExt = path.extname(sourceImagePath).toLowerCase() || ".jpg";
+        const stagedName = `temp_image_to_video_${Date.now()}_${randomUUID().slice(0, 8)}${sourceExt}`;
+        comfyInputFilename = await stageComfyInputFile(sourceImagePath, stagedName);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "The source image is not on this server.";
+        console.error("[comfy/image-to-video] local source unavailable:", detail);
+        return NextResponse.json(
+          {
+            error: "Upload a source image for Image to Video. Local photo folders are not available on this server.",
+          },
+          { status: 400 }
+        );
+      }
+    }
+    if (!comfyInputFilename) {
+      return NextResponse.json(
+        { error: "Upload a source image for Image to Video. filename alone is only available on the studio computer." },
+        { status: 400 }
+      );
+    }
 
     const workflow = loadImageToVideoWorkflowTemplate();
     const loadImageNode = workflow["52"];
@@ -68,7 +93,7 @@ export async function POST(request: Request) {
     samplerNode.inputs.seed = random15DigitInteger();
 
     const response = await fetchWithTimeout(
-      `${COMFY_BASE_URL.replace(/\/$/, "")}/prompt`,
+      `${resolveComfyBaseUrl()}/prompt`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },

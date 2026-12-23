@@ -8,6 +8,10 @@
  *
  * Posts with status `scheduled_with_meta` are owned by Instagram/Meta and are
  * never picked up by the local/cron worker.
+ *
+ * Each candidate is re-read immediately before the Graph API call. A missing
+ * row or any status other than `scheduled` is skipped. This publisher never
+ * deletes media on Instagram, Meta, or TikTok.
  */
 
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
@@ -15,6 +19,7 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { publishToInstagram } from "@/app/actions/publish-instagram";
 import { normalizeInstagramPostType, type InstagramPostType } from "@/lib/instagramMedia";
 import { SCHEDULER_TIMEZONE, schedulerDueCutoffIso } from "@/lib/schedulerTimezone";
+import { decideQueuedPublish } from "@/lib/socialPublishGuard";
 
 const GRAPH_VERSION = "v19.0";
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
@@ -35,12 +40,14 @@ export type DuePost = {
 
 export type PostPublishOutcome =
   | { postId: string; status: "published"; mediaId: string }
-  | { postId: string; status: "failed"; error: string };
+  | { postId: string; status: "failed"; error: string }
+  | { postId: string; status: "skipped"; reason: string };
 
 export type PublishDuePostsResult = {
   processed: number;
   successful: number;
   failed: number;
+  skipped: number;
   outcomes: PostPublishOutcome[];
 };
 
@@ -112,12 +119,21 @@ export async function fetchDuePosts(supabase: SupabaseClient): Promise<DuePost[]
 // ---------------------------------------------------------------------------
 
 async function markPublished(supabase: SupabaseClient, postId: string): Promise<void> {
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("social_posts")
     .update({ status: "published", publish_error: null })
-    .eq("id", postId);
+    .eq("id", postId)
+    .eq("status", "scheduled")
+    .select("id")
+    .maybeSingle();
   if (error) {
     console.error(`[socialPublisher] Failed to mark post ${postId} published:`, error.message);
+    return;
+  }
+  if (!data?.id) {
+    console.warn(
+      `[socialPublisher] Instagram publish finished for ${postId}, but the scheduler row is missing or no longer queued. No platform delete was sent.`
+    );
   }
 }
 
@@ -126,13 +142,63 @@ async function markFailed(
   postId: string,
   errorMessage: string
 ): Promise<void> {
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("social_posts")
     .update({ status: "failed", publish_error: errorMessage.slice(0, 500) })
-    .eq("id", postId);
+    .eq("id", postId)
+    .eq("status", "scheduled")
+    .select("id")
+    .maybeSingle();
   if (error) {
     console.error(`[socialPublisher] Failed to mark post ${postId} failed:`, error.message);
+    return;
   }
+  if (!data?.id) {
+    console.warn(
+      `[socialPublisher] Post ${postId} failed to publish, but the scheduler row is missing or no longer queued. Left it unchanged.`
+    );
+  }
+}
+
+type PublishablePost = DuePost & { status: string | null };
+
+/**
+ * Re-read the scheduler row immediately before any Instagram call.
+ * A deleted post is absent; anything no longer `scheduled` is not ours to publish.
+ */
+async function loadQueuedPost(
+  supabase: SupabaseClient,
+  postId: string
+): Promise<PublishablePost | null> {
+  const full = await supabase
+    .from("social_posts")
+    .select("id, profile_id, file_url, caption, scheduled_at, post_type, status")
+    .eq("id", postId)
+    .maybeSingle();
+
+  if (full.error) {
+    if (/post_type|column|schema|Could not find/i.test(full.error.message ?? "")) {
+      const retry = await supabase
+        .from("social_posts")
+        .select("id, profile_id, file_url, caption, scheduled_at, status")
+        .eq("id", postId)
+        .maybeSingle();
+      if (retry.error) {
+        throw new Error(`Failed to re-check post ${postId}: ${retry.error.message}`);
+      }
+      return (retry.data as PublishablePost | null) ?? null;
+    }
+    throw new Error(`Failed to re-check post ${postId}: ${full.error.message}`);
+  }
+
+  return (full.data as PublishablePost | null) ?? null;
+}
+
+function skipReason(row: PublishablePost | null): string {
+  if (!row?.id) {
+    return "Post is no longer in the scheduler.";
+  }
+  return `Post is no longer queued (status ${row.status ?? "unknown"}).`;
 }
 
 // ---------------------------------------------------------------------------
@@ -178,26 +244,43 @@ async function publishSinglePost(
   supabase: SupabaseClient,
   post: DuePost
 ): Promise<PostPublishOutcome> {
-  const fileUrl = post.file_url?.trim() ?? "";
+  const queued = await loadQueuedPost(supabase, post.id);
+  if (decideQueuedPublish(queued) === "skip") {
+    const reason = skipReason(queued);
+    console.info(`[socialPublisher] Skipping post ${post.id}: ${reason}`);
+    return { postId: post.id, status: "skipped", reason };
+  }
+
+  const fileUrl = queued?.file_url?.trim() ?? "";
   if (!fileUrl || fileUrl.startsWith("blob:")) {
     const error = "Post has no public media URL.";
     await markFailed(supabase, post.id, error);
     return { postId: post.id, status: "failed", error };
   }
 
-  const credentials = await getProfileInstagramCredentials(supabase, post.profile_id);
+  const profileId = queued?.profile_id?.trim() ?? "";
+  const credentials = profileId
+    ? await getProfileInstagramCredentials(supabase, profileId)
+    : null;
   if (!credentials) {
     const error = "Profile has no Instagram credentials configured.";
     await markFailed(supabase, post.id, error);
     return { postId: post.id, status: "failed", error };
   }
 
-  const postType: InstagramPostType = normalizeInstagramPostType(post.post_type);
+  const stillQueued = await loadQueuedPost(supabase, post.id);
+  if (decideQueuedPublish(stillQueued) === "skip") {
+    const reason = skipReason(stillQueued);
+    console.info(`[socialPublisher] Skipping post ${post.id}: ${reason}`);
+    return { postId: post.id, status: "skipped", reason };
+  }
+
+  const postType: InstagramPostType = normalizeInstagramPostType(stillQueued?.post_type);
   const result = await publishToInstagram({
     igAccountId: credentials.igAccountId,
     accessToken: credentials.accessToken,
-    mediaUrl: fileUrl,
-    caption: post.caption?.trim() ?? "",
+    mediaUrl: stillQueued?.file_url?.trim() || fileUrl,
+    caption: stillQueued?.caption?.trim() ?? "",
     postType,
   });
 
@@ -215,9 +298,9 @@ async function publishSinglePost(
 // ---------------------------------------------------------------------------
 
 /**
- * Fetches all due scheduled posts and publishes them one by one.
- * Returns a summary of results.  Safe to call from both the cron route and
- * manual triggers — no side-effects outside Supabase + Meta Graph API.
+ * Fetches due scheduled posts and publishes each one that is still queued.
+ * Deleted posts and posts that left `scheduled` are skipped and are not sent
+ * to Instagram. Safe to call from the cron route and the local worker.
  */
 export async function publishDuePosts(
   supabase: SupabaseClient
@@ -228,7 +311,7 @@ export async function publishDuePosts(
 
   for (const post of duePosts) {
     console.info(
-      `[socialPublisher] Publishing post ${post.id} (profile ${post.profile_id}) type=${post.post_type ?? "FEED"} scheduled at ${post.scheduled_at}`
+      `[socialPublisher] Checking post ${post.id} (profile ${post.profile_id}) type=${post.post_type ?? "FEED"} scheduled at ${post.scheduled_at}`
     );
     const outcome = await publishSinglePost(supabase, post);
     outcomes.push(outcome);
@@ -237,11 +320,13 @@ export async function publishDuePosts(
 
   const successful = outcomes.filter((o) => o.status === "published").length;
   const failed = outcomes.filter((o) => o.status === "failed").length;
+  const skipped = outcomes.filter((o) => o.status === "skipped").length;
 
   return {
     processed: duePosts.length,
     successful,
     failed,
+    skipped,
     outcomes,
   };
 }

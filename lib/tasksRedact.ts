@@ -19,6 +19,8 @@ export function redactTaskRowForRole(row: TaskRow, role: UserRole): TaskRow {
     contact_last_name: null,
     email: null,
     phone: null,
+    instagram: null,
+    tiktok: null,
     street: null,
     zip_code: null,
     city: null,

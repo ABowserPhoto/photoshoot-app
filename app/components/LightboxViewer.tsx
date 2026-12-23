@@ -10,6 +10,7 @@ type LightboxViewerProps = {
   filename?: string;
   absoluteLocalPath?: string;
   storagePath?: string;
+  onRemoveObject?: () => void;
 };
 
 function toSafeFilename(value: string): string {
@@ -38,6 +39,7 @@ export default function LightboxViewer({
   filename = "",
   absoluteLocalPath = "",
   storagePath = "",
+  onRemoveObject,
 }: LightboxViewerProps) {
   const [isSmartSelectMode, setIsSmartSelectMode] = useState(false);
   const [targetCoords, setTargetCoords] = useState<Array<{ x: number; y: number }>>([]);
@@ -652,7 +654,13 @@ export default function LightboxViewer({
         <button
           type="button"
           disabled={isActionLoading}
-          onClick={() => void handleRemoveObject()}
+          onClick={() => {
+            if (onRemoveObject) {
+              onRemoveObject();
+              return;
+            }
+            void handleRemoveObject();
+          }}
           className="rounded-lg border border-zinc-700 bg-zinc-800 px-4 py-2 text-sm font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Remove Object

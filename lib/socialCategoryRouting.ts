@@ -54,6 +54,118 @@ export function resolveSocialCategoryRoute(photoshootType: string): SocialCatego
   return ROUTES[2];
 }
 
+/**
+ * Portrait shoots are whatever the Social Scheduler routes to the Portrait account.
+ * Immobilien and Food have their own routes. Every other photoshoot type — including
+ * Business Portraits, Portrait Pro, Studio Portrait, Hochzeit, Mini Session, Product,
+ * Business, and Event — is Portrait.
+ */
+export function isPortraitSocialShoot(photoshootType: string): boolean {
+  return resolveSocialCategoryRoute(photoshootType).categoryLabel === "Portrait";
+}
+
+export const PORTRAIT_PHOTOGRAPHER_HANDLE = "@aaronbowser_photography";
+export const PORTRAIT_PHOTOGRAPHER_LINE = `Photographer | ${PORTRAIT_PHOTOGRAPHER_HANDLE}`;
+export const PORTRAIT_MODEL_PLACEHOLDER_LINE = "Model | @";
+
+export type SocialCaptionPlatform = "instagram" | "tiktok";
+
+/** Two-line portrait credit. modelHandle is a normalized @handle, or null for the placeholder. */
+export function buildPortraitSocialCaption(modelHandle: string | null): string {
+  const modelLine = modelHandle ? `Model | ${modelHandle}` : PORTRAIT_MODEL_PLACEHOLDER_LINE;
+  return `${PORTRAIT_PHOTOGRAPHER_LINE}\n${modelLine}`;
+}
+
+function modelHandleForPlatform(
+  platform: SocialCaptionPlatform,
+  handles: { instagram: string | null; tiktok: string | null }
+): string | null {
+  switch (platform) {
+    case "instagram":
+      return handles.instagram;
+    case "tiktok":
+      return handles.tiktok;
+    default: {
+      const exhaustive: never = platform;
+      return exhaustive;
+    }
+  }
+}
+
+function handleCreditLines(
+  platform: SocialCaptionPlatform,
+  handles: { instagram: string | null; tiktok: string | null }
+): string[] {
+  const lines: string[] = [];
+  switch (platform) {
+    case "tiktok":
+      if (handles.tiktok) {
+        lines.push(`TikTok | ${handles.tiktok}`);
+      }
+      if (handles.instagram) {
+        lines.push(`Instagram | ${handles.instagram}`);
+      }
+      return lines;
+    case "instagram":
+      if (handles.instagram) {
+        lines.push(`Instagram | ${handles.instagram}`);
+      }
+      if (handles.tiktok) {
+        lines.push(`TikTok | ${handles.tiktok}`);
+      }
+      return lines;
+    default: {
+      const exhaustive: never = platform;
+      return exhaustive;
+    }
+  }
+}
+
+/**
+ * Caption seeded when photoshoot deliverables are queued.
+ * Portrait posts use the photographer/model template. TikTok posts credit the TikTok
+ * handle. When no separate TikTok post is created, the TikTok handle is appended so
+ * it stays available on the Instagram caption.
+ */
+export function buildQueuedSocialCaption(input: {
+  platform: SocialCaptionPlatform;
+  photoshootType: string;
+  clientName?: string;
+  shootLocation?: string;
+  bookingTitle?: string;
+  instagramHandle: string | null;
+  tiktokHandle: string | null;
+  includeTikTokAlongside?: boolean;
+}): string {
+  const handles = {
+    instagram: input.instagramHandle,
+    tiktok: input.tiktokHandle,
+  };
+
+  if (isPortraitSocialShoot(input.photoshootType)) {
+    const caption = buildPortraitSocialCaption(modelHandleForPlatform(input.platform, handles));
+    if (input.platform === "instagram" && input.includeTikTokAlongside && handles.tiktok) {
+      return `${caption}\nTikTok | ${handles.tiktok}`;
+    }
+    return caption;
+  }
+
+  const route = resolveSocialCategoryRoute(input.photoshootType);
+  const base =
+    route.categoryLabel === "Immobilien"
+      ? buildImmobilienSocialCaption(input.bookingTitle)
+      : buildSocialCaptionSeed({
+          clientName: input.clientName,
+          shootLocation: input.shootLocation,
+          photoshootType: input.photoshootType,
+        });
+  const lines = handleCreditLines(input.platform, handles);
+  if (lines.length === 0) {
+    return base;
+  }
+  return `${base}\n${lines.join("\n")}`;
+}
+
 export function profileMatchesRoute(
   route: SocialCategoryRoute,
   profile: { handle?: string | null; clientName?: string | null }

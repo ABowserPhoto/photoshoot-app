@@ -136,13 +136,17 @@ async function listAllUsers() {
   }
 
   // Fetch jibble + archive + module grants from profiles for all users in one query.
-  const [{ data: profiles }, { data: clientLinks, error: clientLinkError }] = await Promise.all([
+  const [{ data: profiles }, { data: clientLinks, error: clientLinkError }, { data: contactLinks, error: contactLinkError }] = await Promise.all([
     supabaseAdmin.from("profiles").select("id, role, jibble_employee_id, is_archived, accessible_modules"),
     supabaseAdmin.from("clients").select("user_id").not("user_id", "is", null),
+    supabaseAdmin.from("contacts").select("user_id").not("user_id", "is", null),
   ]);
 
   if (clientLinkError) {
     return { error: clientLinkError.message };
+  }
+  if (contactLinkError) {
+    return { error: contactLinkError.message };
   }
 
   const jibbleMap = new Map<string, string | null>();
@@ -171,6 +175,12 @@ async function listAllUsers() {
       })
       .filter(Boolean)
   );
+  for (const row of contactLinks ?? []) {
+    const userId = (row as { user_id?: string | null }).user_id;
+    if (typeof userId === "string" && userId) {
+      clientUserIds.add(userId);
+    }
+  }
 
   return {
     users: authUsers

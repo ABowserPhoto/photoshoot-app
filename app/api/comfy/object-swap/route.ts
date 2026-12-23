@@ -6,14 +6,15 @@ import sharp from "sharp";
 
 import { readComfyUploadFilename } from "@/lib/comfy/comfyImageName";
 import { resolveSourceImagePath } from "@/lib/comfy/resolveSourceImagePath";
+import { stageComfyInputBytes } from "@/lib/comfy/stageComfyInput";
 import { fetchWithTimeout } from "@/lib/server/fetchWithTimeout";
+import { resolveComfyBaseUrl } from "@/lib/comfy/resolveComfyBaseUrl";
+import { assertPhotoEditStaff } from "@/lib/server/assertPhotoEditStaff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
-const COMFY_BASE_URL = process.env.COMFYUI_BASE_URL?.trim() || "http://127.0.0.1:8188";
-const COMFY_DEFAULT_ROOT = process.env.COMFYUI_PATH?.trim() || "C:/ComfyUI_windows_portable/ComfyUI";
-const COMFY_INPUT_DIR = process.env.COMFYUI_INPUT_DIR?.trim() || path.join(COMFY_DEFAULT_ROOT, "input");
 const VALID_IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"]);
 const MAX_FLUX_INPUT_SIZE = 1536;
 
@@ -35,6 +36,11 @@ function ensureImageExtension(name: string, fallback = ".png"): string {
 }
 
 export async function POST(request: Request) {
+  const staff = await assertPhotoEditStaff();
+  if (!staff.ok) {
+    return NextResponse.json({ error: staff.error }, { status: staff.status });
+  }
+
   try {
     const formData = await request.formData();
     const filenameEntry = formData.get("filename");
@@ -53,36 +59,34 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "maskFile is required." }, { status: 400 });
     }
 
-    const comfyInputDirResolved = path.resolve(COMFY_INPUT_DIR);
-    fs.mkdirSync(comfyInputDirResolved, { recursive: true });
-
     let mainFilename = uploadedImageName;
     if (!mainFilename) {
       const sourceImagePath = resolveSourceImagePath(filename, taskId);
       const mainExt = path.extname(sourceImagePath).toLowerCase() || ".png";
-      mainFilename = `temp_object_swap_main_${Date.now()}_${randomUUID().slice(0, 8)}${mainExt}`;
-      await sharp(sourceImagePath)
+      const mainName = `temp_object_swap_main_${Date.now()}_${randomUUID().slice(0, 8)}${mainExt}`;
+      const mainBytes = await sharp(sourceImagePath)
         .resize({
           width: MAX_FLUX_INPUT_SIZE,
           height: MAX_FLUX_INPUT_SIZE,
           fit: "inside",
           withoutEnlargement: true,
         })
-        .toFile(path.join(comfyInputDirResolved, mainFilename));
+        .toBuffer();
+      mainFilename = await stageComfyInputBytes(mainBytes, mainName);
     }
 
     const maskExt = ensureImageExtension(maskFileEntry.name || "", ".png");
-    const maskFilename = `mask_${Date.now()}_${randomUUID().slice(0, 8)}${maskExt}`;
-    const maskTargetPath = path.join(comfyInputDirResolved, maskFilename);
+    const maskName = `mask_${Date.now()}_${randomUUID().slice(0, 8)}${maskExt}`;
     const maskBytes = Buffer.from(await maskFileEntry.arrayBuffer());
-    await sharp(maskBytes)
+    const resizedMask = await sharp(maskBytes)
       .resize({
         width: MAX_FLUX_INPUT_SIZE,
         height: MAX_FLUX_INPUT_SIZE,
         fit: "inside",
         withoutEnlargement: true,
       })
-      .toFile(maskTargetPath);
+      .toBuffer();
+    const maskFilename = await stageComfyInputBytes(resizedMask, maskName);
 
     const workflow = loadObjectSwapWorkflowTemplate();
     const mainLoadNode = workflow["17"];
@@ -111,7 +115,7 @@ export async function POST(request: Request) {
     inpaintConditioningNode.inputs.mask = ["999", 0];
 
     const response = await fetchWithTimeout(
-      `${COMFY_BASE_URL.replace(/\/$/, "")}/prompt`,
+      `${resolveComfyBaseUrl()}/prompt`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
